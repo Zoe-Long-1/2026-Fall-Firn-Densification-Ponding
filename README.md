@@ -1,215 +1,200 @@
-# Firn meltwater model
+# Firn column model: densification, meltwater refreezing and ponding
 
-**When does firn stop absorbing meltwater and start ponding it?**
+A 1-D model of a firn column on an ice sheet. It simulates heat conduction, firn
+densification, surface melt, meltwater percolation and refreezing, water ponding
+on low-permeability layers inside the column, and ponding on the surface.
 
-A browser-based 1D model of a firn column on an ice sheet. It solves the heat equation with
-Crank–Nicolson finite volumes, coupled to firn densification, meltwater percolation and refreezing,
-ice-slab formation, perched water and surface ponds. Python runs in the browser with Pyodide in a
-Web Worker; there is no server.
+The simulation is a standalone Python package (`firnmodel/`, numpy only). The
+same code runs in three places: the browser app (through Pyodide in a Web
+Worker), the test suite and the verification notebook.
 
-- **Live app:** `https://<your-username>.github.io/<repository-name>/` *(replace after deploying)*
-- **Verification notebook:** [`verification/verification.ipynb`](verification/verification.ipynb)
-- **AI use statement:** [`AI_STATEMENT.md`](AI_STATEMENT.md)
-
-## The geophysical problem
-
-Much of the Greenland ice sheet is covered by firn, porous snow tens of metres thick. Firn acts as a
-sponge: summer meltwater percolates into it and refreezes, so it never reaches the ocean. Each
-refreezing event leaves ice behind, though, and after warm summers these ice layers can merge into
-**ice slabs** metres thick that water cannot pass through. Meltwater then perches on the slab, fills
-the firn above it, and finally ponds and runs off at the surface (Machguth et al., 2016;
-MacFerrin et al., 2019). This model shows that transition in one column: from full retention, to
-perched water, to slab growth, to surface ponds, as the climate warms.
-
-## The model
-
-### Governing PDE (parabolic)
-
-$$\rho c \frac{\partial T}{\partial t} = \frac{\partial}{\partial z}\left(k(\rho)\frac{\partial T}{\partial z}\right) + L R$$
-
-| Symbol | Meaning | Units |
-|---|---|---|
-| $T(z,t)$ | firn temperature | °C |
-| $z$ | depth below the surface, positive down | m |
-| $\rho$ | firn density (ice matrix, excluding liquid water) | kg m⁻³ |
-| $c$ | specific heat of ice, 2009 | J kg⁻¹ K⁻¹ |
-| $k(\rho)$ | thermal conductivity, $2.5\times10^{-6}\rho^2 - 1.23\times10^{-4}\rho + 0.024$ (Calonne et al., 2011) | W m⁻¹ K⁻¹ |
-| $L$ | latent heat of fusion, $3.34\times10^5$ | J kg⁻¹ |
-| $R$ | refreezing rate | kg m⁻³ s⁻¹ |
-
-**Boundary conditions:** surface temperature $T_s = \min(T_{air}, 0\,°\text{C})$, or $0\,°$C while a pond
-exists (Dirichlet); zero heat flux at the base $z = H$ (Neumann).
-**Initial condition:** uniform $T = T_{mean}$; density from the Herron–Langway steady state.
-
-**Forcing:** $T_{air}(t) = T_{mean} + \gamma t - A\cos\big(2\pi (t - t_0)/365\,\text{d}\big)$, with warming
-trend $\gamma$ and the coldest day $t_0$ in mid-January.
-
-### Numerical method (`firnmodel/heat.py`)
-
-Finite volumes on layers that move down with the firn (a Lagrangian grid, so no advection term is
-needed). For layer $i$ with ice mass $m_i$ and thickness $h_i$, the theta method gives
-
-$$m_i c\,\frac{T_i^{n+1} - T_i^n}{\Delta t} = \theta F_i^{n+1} + (1-\theta)F_i^n, \qquad
-F_i = G_{i-\frac12}(T_{i-1} - T_i) - G_{i+\frac12}(T_i - T_{i+1}),$$
-
-with interface conductances $G_{i+\frac12} = \big(h_i/2k_i + h_{i+1}/2k_{i+1}\big)^{-1}$, surface
-conductance $G_s = 2k_0/h_0$, and $G = 0$ at the base. $\theta = 0.5$ is Crank–Nicolson (default);
-$\theta = 1$ is backward Euler. The tridiagonal system is solved with the Thomas algorithm.
-
-### Coupled processes (operator splitting, each time step)
-
-| Process | Module | Rule |
-|---|---|---|
-| Accumulation | `column.py` | snow at $\rho_{snow}$ added at the surface; thick top layers split, thin ones merge |
-| Densification | `densification.py` | Herron–Langway (1980): $d\rho/dt = c_0 b(\rho_i - \rho)$ below 550 kg m⁻³, $c_1 b^{1/2}(\rho_i-\rho)$ above; integrated exactly over each step |
-| Surface melt | `forcing.py` | degree-day: $M = f_m \max(T_{air}, 0)$ |
-| Refreezing | `hydrology.py` | $m_{rf} = \min\big(W,\ m c(0 - T)/L,\ \rho_i h - m\big)$: limited by water, cold content and pore space; releases latent heat (the $LR$ term) |
-| Percolation | `hydrology.py` | bucket scheme: each layer keeps its irreducible water $S_{irr}\,\phi\,\rho_w h$ and passes the rest down |
-| Perched water | `hydrology.py` | layers with $\rho \ge \rho_{imp}$ block water, which saturates the firn above them from the bottom up |
-| Ponds | `model.py` | water that reaches the surface ponds; drains at rate $r$; freezes from below by conduction into cold firn and from above at negative degree-days |
-
-Density changes over years while temperature changes over days, so updating them in sequence within
-each step is accurate: halving the time step from 1 to 0.5 day changes the default scenario's melt,
-refrozen fraction and first pond year by less than 0.2%, and its final ice thickness by about 6%.
+**Live app:** `https://<your-github-username>.github.io/<repository-name>/`
 
 ## Repository layout
 
-```
-firnmodel/            standalone simulation package (import it from any script)
-  params.py           constants and default parameters
-  forcing.py          air temperature and degree-day melt
-  heat.py             heat-equation solver: Crank–Nicolson + Thomas algorithm
-  densification.py    Herron–Langway densification and its analytical steady state
-  column.py           Lagrangian layers, initial conditions, regridding
-  hydrology.py        refreezing, percolation, perched water, ponding
-  model.py            time loop coupling everything; run(params) -> results
-web/                  user interface (no physics)
-  index.html, style.css, main.js
-  worker.js           Web Worker: loads Pyodide and runs firnmodel
-verification/
-  verification.ipynb  analytical verification, executed with outputs
-tests/                pytest checks (also run by the deploy workflow)
-examples/             working example script, expected output and figure
-.github/workflows/deploy.yml   tests, then deploys to GitHub Pages
-```
+| Path | Contents |
+|---|---|
+| `firnmodel/` | **Simulation code** (the part presented and verified) |
+| `firnmodel/heat.py` | Heat equation: finite volumes, θ-scheme, Thomas tridiagonal solver |
+| `firnmodel/densification.py` | Herron & Langway (1980) and overburden (Vionnet et al. 2012) densification |
+| `firnmodel/hydrology.py` | Bucket / advection percolation, refreezing, ponding |
+| `firnmodel/model.py` | `FirnParams` (all parameters), `FirnColumn` (time loop, boundary conditions, layers, output) |
+| `firnmodel/constants.py` | Physical constants |
+| `notebooks/verification.ipynb` | Analytical verification, executed with outputs saved |
+| `tests/` | Automated tests (pytest), run on every push before deployment |
+| `examples/run_example.py` | Working example with expected results (below) |
+| `web/` | User interface: `index.html`, `main.js`, `style.css`; `worker.js` (Pyodide Web Worker); `bridge.py` (JSON glue, no physics) |
+| `scripts/build_site.sh` | Assembles the website in `_site/` from `web/` + `firnmodel/` |
+| `scripts/make_notebook.py` | Regenerates the verification notebook source |
+| `.github/workflows/deploy.yml` | GitHub Actions: run tests, build site, deploy to GitHub Pages |
+| `docs/figures/` | Comparison figures from model development |
 
-## Running it
+## Running the simulation without the browser
 
-### In the browser
-Open the GitHub Pages link. The first load downloads Pyodide and NumPy (about 15 MB) and then runs the
-default scenario; later runs take about 5–10 s for 40 model years. Choose a scenario or move the
-sliders, press **Run simulation**, and use the **Time** slider to step through the depth profiles.
-
-### Standalone Python
 ```bash
 pip install -r requirements.txt
-python examples/run_example.py          # working example (see below)
-pytest -q tests                         # automated checks, about 15 s
-jupyter notebook verification/verification.ipynb
+python -m pytest                       # 18 tests
+python examples/run_example.py         # writes examples/example_output.png
 ```
 
 ```python
-import firnmodel
-results = firnmodel.run({"T_mean": -12.0, "warming_per_decade": 0.5, "years": 30})
-print(results["summary"])
+from firnmodel import run_model
+res = run_model(T_mean_C=-12, T_amp_C=14, years=5, ice_lens_depth=3.0)
+res["T_C"], res["rho"], res["saturation"]   # [time, depth] arrays on res["z_m"]
 ```
 
-### Local copy of the website
+All parameters, with units and defaults, are the fields of `FirnParams` in `firnmodel/model.py`.
+
+### Working example and expected results
+
+`examples/run_example.py`: mean surface temperature −12 °C, seasonal amplitude
+14 °C, warming 0.4 °C/yr, snowfall 300 kg m⁻² yr⁻¹, a 0.3 m ice lens buried at
+3 m, 5 years, 20 m column. Expected output:
+
+```
+cumulative melt      : 3.899 m w.e.
+cumulative refrozen  : 3.899 m w.e.
+cumulative drainage  : 0.000 m w.e.
+max surface pond     : 0.536 m
+max liquid in column : 0.399 m w.e.
+firn air content     : 8.23 -> 5.52 m
+mass balance error   : ~1e-11 kg m^-2
+```
+
+In the first summer meltwater perches on the lens, then refreezes into an ice
+slab. From the second summer onward the slab blocks percolation and a surface
+pond forms each summer. The same case is the default scenario in the web app.
+
+## Running the web app
+
+The site needs no server-side code. Locally:
+
 ```bash
-mkdir -p _site/firnmodel && cp -r web/. _site/ && cp firnmodel/*.py _site/firnmodel/
-python -m http.server --directory _site 8000    # then open http://localhost:8000
+bash scripts/build_site.sh
+python -m http.server 8000 -d _site     # open http://localhost:8000
 ```
-(Opening `index.html` directly from disk does not work, because the worker has to fetch the Python files.)
 
-### Deploying to GitHub Pages
-1. Push this repository to GitHub (branch `main`).
-2. In **Settings → Pages**, set **Source** to **GitHub Actions**.
-3. The workflow runs the tests, assembles `web/` and `firnmodel/` into a static site, and deploys it.
-   The site URL appears in the workflow run and under Settings → Pages.
+**Deploying:** push to `main`. In the repository's Settings → Pages, set
+*Source* to **GitHub Actions** (one-time). The workflow runs the tests, builds
+`_site/` and deploys it.
 
-## Dependencies and versions
+### Browser dependencies
 
-| Where | Package | Version |
+| Component | Version | Loaded from |
 |---|---|---|
-| Browser | Pyodide (from cdn.jsdelivr.net) | 0.29.5, pinned in `web/worker.js` |
-| Browser | NumPy (loaded by Pyodide) | 2.2.5, the version shipped with Pyodide 0.29.5 |
-| Browser | Plotly.js (from cdn.plot.ly) | 2.35.2, pinned in `web/index.html` |
-| Local | Python, NumPy, Matplotlib, Jupyter, pytest | see `requirements.txt`; tested with Python 3.13, NumPy 2.5.3 |
+| Pyodide | 0.29.5 (Python 3.13) | `https://cdn.jsdelivr.net/pyodide/v0.29.5/full/` (`web/worker.js`) |
+| numpy (Pyodide package) | 2.2.5 | `pyodide.loadPackage("numpy")` |
+| Plotly.js | 2.35.2 | `https://cdn.plot.ly/plotly-2.35.2.min.js` (`web/index.html`) |
 
-The simulation needs only NumPy, so the same code runs in Pyodide and in standard Python.
+The worker downloads the `firnmodel/*.py` files listed in
+`firnmodel/manifest.json` (generated by the build script) and imports them, so
+the browser runs exactly the code in this repository.
 
-## Working example and expected results
+## Governing equations and numerical methods
 
-`python examples/run_example.py` runs the default scenario (−16 °C mean annual temperature, 15 °C
-seasonal amplitude, 0.3 m w.e./yr accumulation, warming 1 °C per decade, 40 years) and should print the
-contents of [`examples/expected_output.txt`](examples/expected_output.txt):
+**Heat conduction (parabolic PDE).**
 
-```
-Total surface melt            8.91 m w.e.
-Refrozen in the firn          63.4 % of melt
-Runoff                        36.6 % of melt
-First surface pond        year 27
-Deepest pond                  0.20 m
-Ice in upper 10 m (end)       3.73 m
-Firn air content             11.24 -> 6.30 m
-```
+    rho c dT/dt = d/dz ( k dT/dz )
 
-The web app shows the same numbers for its default scenario. **Interpretation:** for the first ~20
-years all meltwater refreezes in the firn, warming it through latent heat and filling its pores. Around
-year 23 refrozen layers reach the impermeable density and merge into an ice slab 1–4 m below the
-surface. From then on, water perches on the slab; from year 27 the perched water reaches the surface
-every summer and ponds form, and a growing share of the melt runs off instead of being stored.
+Cell-centred finite volumes on Lagrangian layers (each layer moves with its
+snow), harmonic-mean conductances between layers, θ-scheme in time (θ = 1,
+backward Euler, by default; θ = ½, Crank–Nicolson, optional), tridiagonal system
+solved with the Thomas algorithm. Conductivity from Calonne et al. (2011), heat
+capacity of ice from Cuffey & Paterson (2010).
 
-### App scenarios
+* Top boundary: Dirichlet, the surface temperature, capped at 0 °C (held at 0 °C under a pond).
+* Bottom boundary: Neumann, a prescribed heat flux `geothermal_flux` (default 0, insulated).
+* Initial condition: uniform temperature equal to the mean surface temperature.
 
-| Scenario | What it shows |
-|---|---|
-| Warming: slab, then ponds (default) | the full transition described above |
-| Dry snow zone | no melt; seasonal temperature wave and densification only |
-| Percolation zone | all melt refreezes; firn air content falls but no slab forms in 30 years |
-| Runoff zone with surface lakes | slab forms within a decade; most melt runs off; ponds every summer |
+**Surface forcing.** T_s(t) = T_mean + trend·t − amplitude·cos(2πt / 1 yr).
+Melt rate = degree-day factor × max(T_s − 0 °C, 0).
+
+**Densification** (`densification=`):
+
+* `"herron_langway"` (default): dρ/dt = k(T) Aⁿ (ρ_ice − ρ), n = 1 below and
+  0.5 above 550 kg m⁻³. Integrated exactly over each step. Overburden enters only
+  through the accumulation rate A (steady-state assumption). The initial density
+  profile is the analytical Herron & Langway steady state.
+* `"overburden"`: dρ/dt = ρσ/η, with σ the weight of everything above the layer
+  (including liquid water and the surface pond) and η(ρ, T, liquid water) from
+  Vionnet et al. (2012), with the grain-type factor set to 1.
+
+**Meltwater** (`percolation=`):
+
+* `"bucket"` (default): within each time step water passes down the column. Each
+  layer refreezes what its cold content and pore space allow (latent heat warms
+  the layer, refrozen mass raises its density), holds irreducible water `s_wi`,
+  and passes the excess down, scaled by a permeability factor that falls linearly
+  from 1 to 0 across `perm_width` (100 kg m⁻³) centred on `rho_impermeable`
+  (830 kg m⁻³).
+* `"advection"`: mobile water moves at a finite speed v (hyperbolic PDE
+  ∂θ/∂t + v ∂θ/∂z = −refreezing), first-order upwind with sub-steps keeping
+  the Courant number below 0.9.
+* Ponding: water beyond full saturation backs up into the layers above (a
+  perched water table) and, if it reaches the surface, becomes a surface pond.
+  The pond re-infiltrates when it can, and freezes when the surface is cold.
+  Optional lateral runoff removes ponded water with time scale `runoff_tau_days`.
+
+**Operator splitting**, each time step: accumulation → heat conduction → melt →
+water routing and refreezing → pond freezing → densification → layer splitting
+and merging.
 
 ## Verification
 
-The notebook [`verification/verification.ipynb`](verification/verification.ipynb) imports the same
-`firnmodel` code as the app and shows:
+`notebooks/verification.ipynb` tests the package against analytical solutions:
 
-1. **Heat equation vs. analytical seasonal wave** $T = T_{mean} - Ae^{-z/d}\cos(\omega(t-t_0) - z/d)$,
-   with melt, densification and accumulation switched off: RMS error ≈ 3×10⁻³ °C at the app's
-   resolution, **second-order convergence in Δz and Δt** for Crank–Nicolson, first order in Δt for
-   backward Euler.
-2. **Densification vs. the analytical Herron–Langway steady state**, built up from a uniform initial
-   column: RMS error below 1 kg m⁻³.
-3. **Water mass conservation** in the full model: relative error ~10⁻¹⁵.
+| Test | Result |
+|---|---|
+| Heat equation, decaying sine mode | 2nd order in space; 1st order in time (backward Euler), 2nd (Crank–Nicolson) |
+| Heat equation, basal heat flux steady state T = T_s + qz/k | exact to rounding error |
+| Latent heat of refreezing | exact |
+| Full model, dry site vs Herron & Langway steady profile | RMS 0.05 kg m⁻³ at Δz = 0.1 m, decreasing with Δz |
+| Overburden law, single layer | 1st order in time step |
+| Advection wetting-front speed | close to 1st order in Δz |
+| Mass conservation, all processes on | ~10⁻¹⁰ kg m⁻² |
+
+The same checks run as `tests/` in GitHub Actions before each deployment.
+
+## Interpreting results
+
+* **Melt ÷ snowfall** (shown in the app): above 1, each summer removes more than a
+  year's snow, so the low-density near-surface firn cannot survive and the
+  column turns into ice slabs and dense firn. This is the expected physics.
+* Depth is measured from the current surface. Melt lowers the surface, so buried
+  features appear to rise in summer; snowfall makes them sink.
+* Layers that receive meltwater tend to settle near the impermeable density,
+  because denser layers let in less water and therefore refreeze less. The
+  value where they settle reflects the `rho_impermeable` assumption.
 
 ## Limitations
 
-- **1D:** a pond has a depth but no area; lateral flow is represented only by the runoff rate.
-- **Bucket percolation:** water moves through permeable firn within one time step; the timing of
-  wetting fronts and preferential (piping) flow are not represented. Richards-equation flow is not used.
-- **Ice layers form only where refreezing raises a layer above the impermeable density**; thin ice
-  lenses below the grid resolution are averaged into their layer.
-- **Degree-day melt** stands in for a full surface energy balance, and there is no daily temperature cycle.
-- **Pond freezing** uses the same degree-day factor; absorbed sunlight in ponds is ignored.
-- **Herron–Langway** was calibrated for dry firn at mean annual temperatures; using it with seasonal
-  temperatures and wet firn is a common but approximate choice.
-- The initial temperature is uniform, so the first few years include spin-up.
+* Degree-day melt instead of a surface energy balance; no rain; no solar radiation penetrating below the surface.
+* Bucket percolation is instantaneous; the advection option uses a constant speed. Neither solves Darcy/Richards flow, and preferential flow is not represented.
+* Permeability is a linear ramp in density, not a measured permeability law.
+* Lateral flow is only a bulk drainage time scale.
+* Herron & Langway is an empirical dry-firn law and assumes steady state. The overburden law was developed for seasonal snow and ignores grain type.
+* The heat capacity of liquid water in the pores is neglected.
+* The model base is tens of metres down, not at the bed; the "geothermal" flux is a prescribed basal heat flux.
+* Operator splitting adds a first-order-in-time error between processes.
 
 ## References
 
-- Calonne, N., Flin, F., Morin, S., Lesaffre, B., Rolland du Roscoat, S., and Geindreau, C. (2011).
-  Numerical and experimental investigations of the effective thermal conductivity of snow.
-  *Geophysical Research Letters*, 38, L23501.
-- Carslaw, H. S., and Jaeger, J. C. (1959). *Conduction of Heat in Solids*, 2nd ed. Oxford University Press.
-- Coléou, C., and Lesaffre, B. (1998). Irreducible water saturation in snow: experimental results in a
-  cold laboratory. *Annals of Glaciology*, 26, 64–68.
-- Cuffey, K. M., and Paterson, W. S. B. (2010). *The Physics of Glaciers*, 4th ed. Academic Press.
-- Herron, M. M., and Langway, C. C. (1980). Firn densification: an empirical model.
-  *Journal of Glaciology*, 25(93), 373–385.
-- MacFerrin, M., et al. (2019). Rapid expansion of Greenland's low-permeability ice slabs.
-  *Nature*, 573, 403–407.
-- Machguth, H., et al. (2016). Greenland meltwater storage in firn limited by near-surface ice formation.
-  *Nature Climate Change*, 6, 390–393.
-- Pyodide: https://pyodide.org · Plotly.js: https://plotly.com/javascript/
+* Calonne, N., Flin, F., Morin, S., Lesaffre, B., du Roscoat, S. R., & Geindreau, C. (2011). Numerical and experimental investigations of the effective thermal conductivity of snow. *Geophysical Research Letters*, 38, L23501.
+* Cuffey, K. M., & Paterson, W. S. B. (2010). *The Physics of Glaciers* (4th ed.). Academic Press.
+* Herron, M. M., & Langway, C. C. (1980). Firn densification: an empirical model. *Journal of Glaciology*, 25(93), 373–385.
+* Vionnet, V., et al. (2012). The detailed snowpack scheme Crocus and its implementation in SURFEX v7.2. *Geoscientific Model Development*, 5, 773–791.
+* Pyodide (https://pyodide.org), numpy (https://numpy.org), Plotly.js (https://plotly.com/javascript/).
 
-Check constants and citations against the original papers before relying on them.
+## AI-use statement
+
+*Draft. Edit so it describes what you actually did.*
+
+This project was developed with Claude (Anthropic), used as a coding agent
+through claude.ai. Claude drafted the simulation package, tests, web interface,
+Web Worker integration, deployment workflow and verification notebook from my
+project description and the course requirements. I directed the modelling
+choices (for example, switching between bucket and finite-speed percolation,
+adding gradual permeability, the overburden densification option and a basal
+heat flux), questioned results that looked unphysical, reviewed the code and
+checked the verification results. I am responsible for the scientific content
+and its correctness.

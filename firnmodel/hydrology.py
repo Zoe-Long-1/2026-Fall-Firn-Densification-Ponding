@@ -1,167 +1,261 @@
-"""Meltwater in the firn: refreezing, bucket percolation, perched water, ponding.
-
-These are local rules, not a PDE.  Each time step, water from the surface is
-passed down the column layer by layer ("bucket scheme"):
-
-1. In each permeable layer the water first refreezes, limited by
-   - the water available,
-   - the cold content: freezing releases latent heat, which warms the layer;
-     refreezing stops when the layer reaches 0 deg C,
-   - the pore space: the layer cannot become denser than ice.
-2. The layer then keeps up to its irreducible water content (water held by
-   capillary forces) and passes the rest down.
-3. A layer with density >= rho_impermeable (an ice layer or slab) blocks
-   water.  Water arriving on top of it fills the layers above from the bottom
-   up to saturation: this is perched water.
-4. If the perched water table reaches the surface, the excess becomes a
-   surface pond.
-
-Water reaching the base of the column leaves as deep drainage.
 """
+Meltwater percolation, refreezing and ponding.
 
+Two percolation schemes (FirnParams.percolation):
+
+"bucket" (default) - water is routed through the whole column within one
+time step, top to bottom.  In each layer:
+  1. Refreezing until the layer's cold content is used up, the water runs
+     out, or the pores are full of ice.  Latent heat warms the layer and the
+     refrozen mass raises its density.
+  2. Retention of irreducible water, S_wi * (pore capacity).
+  3. The excess passes to the layer below, scaled by the permeability factor
+     f(rho_below), which falls linearly from 1 to 0 across a band of width
+     `perm_width` centred on rho_impermeable.  What is not passed stays.
+  4. Water beyond full saturation backs up into the layers above (perched
+     water table); water that reaches the surface is a surface pond.
+
+"advection" - mobile water moves down at a finite speed v, i.e. the linear
+advection equation  d(theta_m)/dt + v d(theta_m)/dz = -(refreezing),
+solved with first-order upwind finite volumes and sub-steps that keep the
+Courant number v dt_s / dz below 0.9.  Same refreezing, permeability and
+ponding rules, applied every sub-step.
+
+All water amounts are masses per unit area [kg m^-2] (= mm w.e.).
+"""
 import numpy as np
+from .constants import RHO_ICE, RHO_WATER, T_MELT, L_FUSION
+from .heat import heat_capacity_ice
 
-from .params import C_ICE, L_FUSION, RHO_ICE, RHO_WATER
+COURANT_MAX = 0.9
 
 
-def storage_limits(m, rho, irreducible_saturation):
-    """Irreducible and maximum (saturated) water per layer [kg m^-2].
+def porosity(rho):
+    return np.maximum(0.0, 1.0 - rho / RHO_ICE)
 
-    porosity  phi   = 1 - rho / rho_ice
-    W_max           = phi * rho_w * h          (all pores filled)
-    W_irr           = S_irr * W_max            (held against gravity)
+
+def saturation_capacity(rho, dz):
+    """Water mass that completely fills the pore space [kg m^-2]."""
+    return porosity(rho) * RHO_WATER * dz
+
+
+def _backfill(lw, rho, dz, i_start, amount):
+    """Fill layers i_start, i_start-1, ..., 0 to saturation with `amount`.
+
+    Returns the water that did not fit (it reaches the surface).
     """
-    h = m / rho
-    porosity = np.clip(1.0 - rho / RHO_ICE, 0.0, 1.0)
-    W_max = porosity * RHO_WATER * h
-    return irreducible_saturation * W_max, W_max
+    for j in range(i_start, -1, -1):
+        if amount <= 0.0:
+            break
+        room = saturation_capacity(rho[j], dz[j]) - lw[j]
+        if room > 0.0:
+            add = min(amount, room)
+            lw[j] += add
+            amount -= add
+    return amount
 
 
-def refreeze(col):
-    """Refreeze liquid water in every layer as far as the limits allow.
+def refreeze(T, rho, dz, lw):
+    """Refreeze liquid water in every layer (arrays updated in place).
 
-    m_rf = min( W,  m c (0 - T) / L,  rho_ice h - m )
-
-    Returns the total mass refrozen [kg m^-2].  The latent heat L*m_rf warms
-    the layer; this is the source term L*R of the heat equation, applied as a
-    separate step after the conduction solve (operator splitting).
+    Returns the refrozen mass [kg m^-2].
     """
-    h = col.h
-    cold_limit = np.maximum(col.m * C_ICE * (0.0 - col.T), 0.0) / L_FUSION
-    pore_limit = np.maximum(RHO_ICE * h - col.m, 0.0)
-    m_rf = np.minimum(col.W, np.minimum(cold_limit, pore_limit))
-    if not np.any(m_rf > 0.0):
+    wet = lw > 0.0
+    if not wet.any():
         return 0.0
-    m_new = col.m + m_rf
-    col.T = (col.m * C_ICE * col.T + L_FUSION * m_rf) / (m_new * C_ICE)
-    col.m = m_new
-    col.rho = m_new / h            # thickness fixed, so density rises
-    col.W = col.W - m_rf
-    return float(m_rf.sum())
+    m = rho * dz
+    c = heat_capacity_ice(T)
+    cold_content = c * m * (T_MELT - T) / L_FUSION      # water it can freeze
+    pore_room = (RHO_ICE - rho) * dz
+    R = np.clip(np.minimum(np.minimum(lw, cold_content), pore_room), 0.0, None)
+    R[~wet] = 0.0
+    T += R * L_FUSION / (c * m)
+    np.minimum(T, T_MELT, out=T)
+    rho += R / dz
+    lw -= R
+    return float(R.sum())
 
 
-def melt_warm_layers(col):
-    """Convert heat above 0 deg C into melt inside the column.
+def _overflow(rho, dz, lw):
+    """Push water beyond full saturation up toward the surface.
 
-    The surface temperature never exceeds 0 deg C, but the Crank-Nicolson
-    solution can overshoot very slightly.  Instead of discarding that energy,
-    it melts ice: m_melt = m c T / L.  Returns the mass melted [kg m^-2].
+    Returns water that reaches the surface [kg m^-2].
     """
-    warm = col.T > 0.0
-    if not np.any(warm):
-        return 0.0
-    h = col.h
-    m_melt = np.where(warm, np.minimum(col.m * C_ICE * col.T / L_FUSION, 0.5 * col.m), 0.0)
-    col.m = col.m - m_melt
-    col.rho = col.m / h
-    col.W = col.W + m_melt
-    col.T = np.where(warm, 0.0, col.T)
-    return float(m_melt.sum())
+    sat = saturation_capacity(rho, dz)
+    over = lw - sat
+    to_surface = 0.0
+    for i in np.nonzero(over > 1e-12)[0][::-1]:
+        excess = lw[i] - saturation_capacity(rho[i], dz[i])
+        if excess <= 0.0:
+            continue
+        lw[i] -= excess
+        to_surface += _backfill(lw, rho, dz, i - 1, excess)
+    return to_surface
 
 
-def _refreeze_layer(m, T, W, h):
-    """Scalar version of ``refreeze`` for one layer, used inside the percolation loop."""
-    m_rf = min(W, max(m * C_ICE * (0.0 - T), 0.0) / L_FUSION, max(RHO_ICE * h - m, 0.0))
-    if m_rf <= 0.0:
-        return m, T, W, 0.0
-    m_new = m + m_rf
-    T_new = (m * C_ICE * T + L_FUSION * m_rf) / (m_new * C_ICE)
-    return m_new, T_new, W - m_rf, m_rf
+def permeability_factor(rho, rho_imp, width):
+    """Fraction of mobile water a layer of density rho lets in [0-1].
+
+    1 below rho_imp - width/2, 0 above rho_imp + width/2, linear in between.
+    width = 0 gives the hard on/off threshold.
+    """
+    rho = np.asarray(rho, dtype=float)
+    if width <= 0.0:
+        return np.where(rho >= rho_imp, 0.0, 1.0)
+    return np.clip((rho_imp + 0.5 * width - rho) / width, 0.0, 1.0)
 
 
-def percolate(col, water_in, p):
-    """Route surface water through the column for one time step.
+def n_substeps(dz, dt, v):
+    """Number of sub-steps that keeps v dt_s / dz <= COURANT_MAX in typical layers."""
+    if v <= 0.0:
+        return 1
+    dz_ref = np.median(dz)
+    return max(1, int(np.ceil(v * dt / (COURANT_MAX * dz_ref))))
+
+
+def route_water_advection(T, rho, dz, lw, q_surface, dt, v_perc, s_wi=0.02,
+                rho_imp=830.0, free_drainage=True, perm_width=100.0):
+    """Percolate, refreeze and pond water for one model time step.
+
+    Arrays T, rho, lw are updated in place.
 
     Parameters
     ----------
-    col : Column (modified in place)
-    water_in : surface melt plus existing pond water [kg m^-2]
-    p : parameter dictionary
+    T, rho, dz, lw : (n,) layer temperature [K], density [kg m^-3],
+                     thickness [m], liquid water [kg m^-2]
+    q_surface      : water arriving at the surface during this step [kg m^-2]
+    dt             : model time step [s]
+    v_perc         : percolation speed of mobile water [m s^-1]
+    s_wi           : irreducible water saturation (fraction of pore volume)
+    rho_imp        : centre of the permeable-to-impermeable transition [kg m^-3]
+    perm_width     : width of that transition [kg m^-3]; 0 = hard threshold
+    free_drainage  : water leaving the bottom layer drains out of the domain
 
     Returns
     -------
-    dict with
-        pond     water left at the surface                   [kg m^-2]
-        lateral  water that could not be stored below a deeper ice layer and
-                 is assumed to flow sideways                   [kg m^-2]
-        deep     water draining out of the column base       [kg m^-2]
-        refrozen water refrozen during percolation           [kg m^-2]
+    dict with 'pond' (water on the surface at the end of the step),
+    'refrozen', 'drainage' [kg m^-2], and 'substeps'
     """
-    rho_imp = p["rho_impermeable"]
-    s_irr = p["irreducible_saturation"]
-    out = {"pond": 0.0, "lateral": 0.0, "deep": 0.0, "refrozen": 0.0}
+    pond = 0.0
+    refrozen = 0.0
+    drainage = 0.0
 
-    W_irr, _ = storage_limits(col.m, col.rho, s_irr)
-    if water_in <= 0.0 and not np.any(col.W > W_irr + 1e-9):
-        return out                 # dry, or only immobile water: nothing moves
+    # Nothing can move: only refreeze what is already there.
+    mobile0 = lw - s_wi * saturation_capacity(rho, dz)
+    if q_surface <= 0.0 and not (mobile0 > 1e-12).any():
+        refrozen = refreeze(T, rho, dz, lw)
+        return {"pond": 0.0, "refrozen": refrozen, "drainage": 0.0,
+                "substeps": 1}
 
-    m = col.m.tolist()
-    rho = col.rho.tolist()
-    T = col.T.tolist()
-    W = col.W.tolist()
-    h = [mi / ri for mi, ri in zip(m, rho)]
+    ns = n_substeps(dz, dt, v_perc)
+    dts = dt / ns
+    q_in = q_surface / ns
+    courant = np.minimum(1.0, v_perc * dts / dz)
 
-    carry = water_in            # water moving down [kg m^-2]
-    segment = []                # permeable layers since the last barrier
-    first_segment = True        # the segment that starts at the surface
+    for _ in range(ns):
+        # 1. surface input (pond water waiting at the surface re-enters too)
+        supply = q_in + pond
+        pond = 0.0
+        enter = supply * permeability_factor(rho[0], rho_imp, perm_width)
+        lw[0] += enter
+        pond = supply - enter
 
-    for i in range(len(m)):
-        if rho[i] >= rho_imp:
-            # Impermeable layer: perched water fills the segment from the bottom up.
-            for j in reversed(segment):
-                porosity = max(1.0 - rho[j] / RHO_ICE, 0.0)
-                room = porosity * RHO_WATER * h[j] - W[j]
-                if room > 0.0:
-                    add = min(room, carry)
-                    W[j] += add
-                    carry -= add
-                if carry <= 0.0:
-                    break
-            if carry > 0.0:
-                if first_segment:
-                    out["pond"] += carry       # perched water reached the surface
-                else:
-                    out["lateral"] += carry
-            carry = 0.0
-            segment = []
-            first_segment = False
+        # 2. refreezing
+        refrozen += refreeze(T, rho, dz, lw)
+
+        # 3. upwind transport of mobile water
+        mobile = np.maximum(0.0, lw - s_wi * saturation_capacity(rho, dz))
+        moved = courant * mobile
+        moved[:-1] *= permeability_factor(rho[1:], rho_imp, perm_width)
+        if not free_drainage:
+            moved[-1] = 0.0
+        lw -= moved
+        lw[1:] += moved[:-1]
+        drainage += moved[-1]
+
+        # 4. saturation excess backs up; what reaches the top is a surface pond
+        pond += _overflow(rho, dz, lw)
+
+    return {"pond": pond, "refrozen": refrozen, "drainage": drainage,
+            "substeps": ns}
+
+
+def route_water_bucket(T, rho, dz, lw, q_surface, s_wi=0.02, rho_imp=830.0,
+                       free_drainage=True, perm_width=100.0):
+    """Route water through the whole column in one pass (arrays updated in place).
+
+    Returns dict with 'pond', 'refrozen', 'drainage' [kg m^-2].
+    """
+    n = len(T)
+    pond = 0.0
+    refrozen = 0.0
+    drainage = 0.0
+
+    f_top = float(permeability_factor(rho[0], rho_imp, perm_width))
+    q = q_surface * f_top                       # water entering the top layer
+    pond += q_surface - q
+
+    for i in range(n):
+        w = lw[i] + q
+        q = 0.0
+        if w <= 0.0:
             continue
 
-        # Permeable layer: add water, refreeze, keep the irreducible part.
-        W[i] += carry
-        m[i], T[i], W[i], m_rf = _refreeze_layer(m[i], T[i], W[i], h[i])
-        out["refrozen"] += m_rf
-        rho[i] = m[i] / h[i]
-        porosity = max(1.0 - rho[i] / RHO_ICE, 0.0)
-        w_irr = s_irr * porosity * RHO_WATER * h[i]
-        carry = max(W[i] - w_irr, 0.0)
-        W[i] -= carry
-        segment.append(i)
+        # 1. refreezing
+        m = rho[i] * dz[i]
+        c = heat_capacity_ice(T[i])
+        cold_content = c * m * (T_MELT - T[i]) / L_FUSION
+        pore_room = (RHO_ICE - rho[i]) * dz[i]
+        R = max(0.0, min(w, cold_content, pore_room))
+        if R > 0.0:
+            T[i] = min(T_MELT, T[i] + R * L_FUSION / (c * m))
+            rho[i] += R / dz[i]
+            w -= R
+            refrozen += R
 
-    out["deep"] += carry       # water leaving the base of the column
+        # 2. retention and 3. percolation (scaled by permeability below)
+        sat = saturation_capacity(rho[i], dz[i])
+        excess = max(0.0, w - s_wi * sat)
+        if i == n - 1:
+            if free_drainage:
+                drainage += excess
+                w -= excess
+        else:
+            q = excess * float(permeability_factor(rho[i + 1], rho_imp, perm_width))
+            w -= q
 
-    col.m = np.array(m)
-    col.rho = np.array(rho)
-    col.T = np.array(T)
-    col.W = np.array(W)
-    return out
+        # 4. water beyond full saturation backs up toward the surface
+        if w > sat:
+            pond += _backfill(lw, rho, dz, i - 1, w - sat)
+            w = sat
+        lw[i] = w
+
+    return {"pond": pond, "refrozen": refrozen, "drainage": drainage}
+
+
+def route_water(T, rho, dz, lw, q_surface, dt, v_perc, s_wi=0.02,
+                rho_imp=830.0, free_drainage=True, perm_width=100.0,
+                scheme="bucket"):
+    """Dispatch to the chosen percolation scheme ("bucket" or "advection")."""
+    if scheme == "bucket":
+        return route_water_bucket(T, rho, dz, lw, q_surface, s_wi, rho_imp,
+                                  free_drainage, perm_width)
+    if scheme == "advection":
+        return route_water_advection(T, rho, dz, lw, q_surface, dt, v_perc,
+                                     s_wi, rho_imp, free_drainage, perm_width)
+    raise ValueError("scheme must be 'bucket' or 'advection'")
+
+
+def lateral_runoff(rho, dz, lw, s_wi, dt, tau):
+    """Drain ponded water (above irreducible) with e-folding time tau [s].
+
+    A simple stand-in for lateral flow, which a 1-D column cannot resolve.
+    Returns the mass removed [kg m^-2]; lw is updated in place.
+    """
+    if tau is None or tau <= 0.0:
+        return 0.0
+    irr = s_wi * saturation_capacity(rho, dz)
+    mobile = np.maximum(0.0, lw - irr)
+    out = mobile * (1.0 - np.exp(-dt / tau))
+    lw -= out
+    return float(out.sum())

@@ -1,142 +1,130 @@
-"""Heat conduction in the firn column: the PDE solved by the course method.
-
-Governing equation (1D, depth z positive downward):
-
-    rho * c * dT/dt = d/dz ( k(rho) * dT/dz ) + L * R
-
-The latent-heat source L*R from refreezing is handled separately in
-``hydrology.refreeze`` (operator splitting).  This module solves the
-conduction part with the theta method on a finite-volume grid:
-
-    theta = 0.5  -> Crank-Nicolson   (second order in time)
-    theta = 1.0  -> backward Euler   (first order in time)
-
-Each layer i is a control volume with ice mass m_i [kg m^-2], thickness h_i [m]
-and temperature T_i at its centre.  Discretising the PDE over one layer:
-
-    C_i (T_i^{n+1} - T_i^n) / dt = theta * F_i^{n+1} + (1 - theta) * F_i^n
-
-    C_i = m_i * c                                   (heat capacity, J m^-2 K^-1)
-    F_i = G_{i-1/2} (T_{i-1} - T_i) - G_{i+1/2} (T_i - T_{i+1})   (net heat flux, W m^-2)
-
-G_{i+1/2} is the thermal conductance between neighbouring layer centres,
-the two half-layers in series:
-
-    G_{i+1/2} = 1 / ( h_i / (2 k_i) + h_{i+1} / (2 k_{i+1}) )
-
-Boundary conditions:
-    top    (z = 0): Dirichlet, T = T_s(t).  The surface sits half a layer
-                    above the first centre, so G_s = 2 k_0 / h_0.
-    bottom (z = H): zero heat flux, G_{N-1/2} = 0.
-
-The resulting linear system is tridiagonal and is solved with the Thomas
-algorithm below.
 """
+1-D heat conduction in the firn column (parabolic PDE).
 
+    rho c dT/dt = d/dz ( k dT/dz )
+
+Discretisation
+--------------
+* Space: cell-centred finite volumes on a (possibly non-uniform) stack of
+  layers.  T[i] is the temperature at the centre of layer i, z is positive
+  downward, layer 0 is at the surface.
+* Time: theta scheme.  theta = 1 is backward Euler (default, unconditionally
+  stable, 1st order in time); theta = 0.5 is Crank-Nicolson (2nd order);
+  theta = 0 is forward Euler (explicit, conditionally stable).
+* The resulting tridiagonal system is solved with the Thomas algorithm.
+
+Boundary conditions
+-------------------
+* Top:    Dirichlet (prescribed surface temperature), applied at the top face.
+* Bottom: zero-flux Neumann (default), a prescribed flux, or Dirichlet.
+
+Only numpy is used so the module runs unchanged in Pyodide.
+"""
 import numpy as np
 
-from .params import C_ICE
 
+def thomas(a, b, c, d):
+    """Solve a tridiagonal system  a[i] x[i-1] + b[i] x[i] + c[i] x[i+1] = d[i].
 
-def conductivity(rho):
-    """Effective thermal conductivity of firn [W m^-1 K^-1].
-
-    Calonne et al. (2011): k = 2.5e-6 rho^2 - 1.23e-4 rho + 0.024, rho in kg m^-3.
-    Gives about 0.26 W/m/K for fresh snow (350 kg/m3) and 2.0 for ice.
+    a[0] and c[-1] are ignored.  Inputs are not modified.
     """
-    rho = np.asarray(rho, dtype=float)
-    return 2.5e-6 * rho**2 - 1.23e-4 * rho + 0.024
+    n = len(d)
+    cp = np.empty(n)
+    dp = np.empty(n)
+    cp[0] = c[0] / b[0]
+    dp[0] = d[0] / b[0]
+    for i in range(1, n):                      # forward elimination
+        denom = b[i] - a[i] * cp[i - 1]
+        cp[i] = c[i] / denom
+        dp[i] = (d[i] - a[i] * dp[i - 1]) / denom
+    x = np.empty(n)
+    x[-1] = dp[-1]
+    for i in range(n - 2, -1, -1):             # back substitution
+        x[i] = dp[i] - cp[i] * x[i + 1]
+    return x
 
 
-def solve_tridiagonal(lower, diag, upper, rhs):
-    """Solve a tridiagonal system with the Thomas algorithm.
+def interface_conductance(dz, k):
+    """Thermal conductance [W m^-2 K^-1] between the centres of adjacent layers.
 
-    lower[i] multiplies x[i-1] (lower[0] unused), diag[i] multiplies x[i],
-    upper[i] multiplies x[i+1] (upper[-1] unused).  The matrix here is
-    diagonally dominant, so no pivoting is needed.
+    Two half-layers in series (harmonic mean), which keeps the heat flux
+    continuous across layers with different conductivity.
+    Returns an array of length n-1; G[i] couples layer i and i+1.
     """
-    a = list(lower)
-    b = list(diag)
-    c = list(upper)
-    d = list(rhs)
-    n = len(b)
-    c_prime = [0.0] * n
-    d_prime = [0.0] * n
-
-    # Forward elimination
-    c_prime[0] = c[0] / b[0]
-    d_prime[0] = d[0] / b[0]
-    for i in range(1, n):
-        denom = b[i] - a[i] * c_prime[i - 1]
-        c_prime[i] = c[i] / denom
-        d_prime[i] = (d[i] - a[i] * d_prime[i - 1]) / denom
-
-    # Back substitution
-    x = [0.0] * n
-    x[n - 1] = d_prime[n - 1]
-    for i in range(n - 2, -1, -1):
-        x[i] = d_prime[i] - c_prime[i] * x[i + 1]
-    return np.array(x)
+    return 1.0 / (0.5 * dz[:-1] / k[:-1] + 0.5 * dz[1:] / k[1:])
 
 
-def conductances(h, k):
-    """Surface conductance G_s and interface conductances G_{i+1/2} [W m^-2 K^-1].
-
-    Returns (G_s, G) where G has length N; G[i] couples layer i to i+1 and
-    G[N-1] = 0 enforces the zero-flux bottom boundary.
-    """
-    G = np.zeros_like(h)
-    G[:-1] = 1.0 / (0.5 * h[:-1] / k[:-1] + 0.5 * h[1:] / k[1:])
-    G_s = 2.0 * k[0] / h[0]
-    return G_s, G
-
-
-def net_flux(T, Ts, G_s, G):
-    """Net conductive heat flux into each layer, F_i [W m^-2]."""
-    F = np.zeros_like(T)
-    flux_down = G[:-1] * (T[:-1] - T[1:])   # flux from layer i to i+1
-    F[:-1] -= flux_down
-    F[1:] += flux_down
-    F[0] += G_s * (Ts - T[0])               # flux from the surface into layer 0
-    return F
-
-
-def heat_step(T, m, h, rho, Ts_old, Ts_new, dt, theta=0.5):
-    """Advance temperature one time step with the theta method.
+def heat_step(T, dz, k, rho_c, dt, T_top_old, T_top_new,
+              bottom="neumann", T_bot_old=None, T_bot_new=None,
+              q_bot=0.0, theta=1.0):
+    """Advance layer temperatures by one time step.
 
     Parameters
     ----------
-    T : array, layer temperatures at time n [deg C]
-    m : array, ice mass per layer [kg m^-2]
-    h : array, layer thickness [m]
-    rho : array, layer density [kg m^-3] (sets conductivity)
-    Ts_old, Ts_new : surface temperature at time n and n+1 [deg C]
-    dt : time step [s]
-    theta : 0.5 for Crank-Nicolson, 1.0 for backward Euler
+    T        : (n,) layer temperatures at time level n [K]
+    dz       : (n,) layer thicknesses [m]
+    k        : (n,) thermal conductivity [W m^-1 K^-1]
+    rho_c    : (n,) volumetric heat capacity rho*c [J m^-3 K^-1]
+    dt       : time step [s]
+    T_top_old, T_top_new : surface temperature at time levels n and n+1 [K]
+    bottom   : "neumann" (flux q_bot into the column from below [W m^-2],
+               0 = insulated) or "dirichlet" (T_bot_old / T_bot_new)
+    theta    : time weighting (1 = backward Euler, 0.5 = Crank-Nicolson)
 
     Returns
     -------
-    T_new : array, temperatures at time n+1 [deg C]
-    q_surface : mean heat flux from the surface into the firn over the step [W m^-2]
+    (n,) temperatures at time level n+1 [K]
     """
-    k = conductivity(rho)
-    G_s, G = conductances(h, k)
-    C = m * C_ICE                       # heat capacity of each layer [J m^-2 K^-1]
+    T = np.asarray(T, dtype=float)
+    n = len(T)
+    C = rho_c * dz                       # heat capacity per unit area [J m^-2 K^-1]
+    G = interface_conductance(dz, k)     # interior faces
+    G_top = 2.0 * k[0] / dz[0]           # half layer between surface and centre 0
+    G_bot = 2.0 * k[-1] / dz[-1] if bottom == "dirichlet" else 0.0
 
-    G_above = np.concatenate(([G_s], G[:-1]))   # conductance to the layer above
-    G_below = G                                  # conductance to the layer below
+    # Spatial operator L T = lower*T[i-1] + diag*T[i] + upper*T[i+1]  [W m^-2]
+    lower = np.zeros(n)
+    upper = np.zeros(n)
+    lower[1:] = G
+    upper[:-1] = G
+    diag = -(lower + upper)
+    diag[0] -= G_top
+    diag[-1] -= G_bot
 
-    # Implicit part (time n+1): tridiagonal matrix
-    diag = C / dt + theta * (G_above + G_below)
-    lower = -theta * G_above          # coefficient of T_{i-1}
-    upper = -theta * G_below          # coefficient of T_{i+1}
-    lower[0] = 0.0                    # surface handled through the right-hand side
+    # Boundary source terms at the old and new time levels
+    s_old = np.zeros(n)
+    s_new = np.zeros(n)
+    s_old[0] = G_top * T_top_old
+    s_new[0] = G_top * T_top_new
+    if bottom == "dirichlet":
+        s_old[-1] += G_bot * T_bot_old
+        s_new[-1] += G_bot * T_bot_new
+    elif bottom == "neumann":
+        s_old[-1] += q_bot
+        s_new[-1] += q_bot
+    else:
+        raise ValueError("bottom must be 'neumann' or 'dirichlet'")
 
-    # Explicit part (time n) plus the known surface temperature at n+1
-    rhs = C / dt * T + (1.0 - theta) * net_flux(T, Ts_old, G_s, G)
-    rhs[0] += theta * G_s * Ts_new
+    # C (T_new - T_old)/dt = theta (L T_new + s_new) + (1-theta)(L T_old + s_old)
+    LT_old = diag * T
+    LT_old[1:] += lower[1:] * T[:-1]
+    LT_old[:-1] += upper[:-1] * T[1:]
+    rhs = C * T / dt + (1.0 - theta) * (LT_old + s_old) + theta * s_new
 
-    T_new = solve_tridiagonal(lower, diag, upper, rhs)
+    if theta == 0.0:
+        return rhs * dt / C
 
-    q_surface = G_s * (theta * (Ts_new - T_new[0]) + (1.0 - theta) * (Ts_old - T[0]))
-    return T_new, q_surface
+    a = -theta * lower
+    b = C / dt - theta * diag
+    c = -theta * upper
+    return thomas(a, b, c, rhs)
+
+
+def conductivity_calonne(rho):
+    """Snow/firn thermal conductivity, Calonne et al. (2011) [W m^-1 K^-1]."""
+    return 0.024 - 1.23e-4 * rho + 2.5e-6 * rho ** 2
+
+
+def heat_capacity_ice(T):
+    """Specific heat capacity of ice, Cuffey & Paterson (2010) [J kg^-1 K^-1]."""
+    return 152.5 + 7.122 * T

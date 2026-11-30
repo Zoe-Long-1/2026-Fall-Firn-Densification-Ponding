@@ -1,70 +1,54 @@
-// Web Worker: loads Pyodide and the firnmodel Python package, then runs
-// simulations on request so the page stays responsive.
-//
-// Messages in:  {type: "run", params: {...}}
-// Messages out: {type: "status", text}, {type: "ready", pyodideVersion},
-//               {type: "progress", fraction}, {type: "result", json},
-//               {type: "error", message}
+// Web Worker: runs the Python firn model with Pyodide so the page stays responsive.
+// The simulation code is the firnmodel/ package, copied next to this file at build time.
 
 const PYODIDE_VERSION = "0.29.5";
-const DEFAULT_PYODIDE_URL = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
-// Optional override (for offline testing): worker.js?pyodide=<base url>
-const PYODIDE_URL = new URL(self.location.href).searchParams.get("pyodide") || DEFAULT_PYODIDE_URL;
+const PYODIDE_INDEX = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
 
-// The Python simulation files, copied next to the site by the deploy workflow.
-const PY_MODULES = [
-  "__init__.py", "params.py", "forcing.py", "heat.py",
-  "densification.py", "column.py", "hydrology.py", "model.py",
-];
-
-importScripts(PYODIDE_URL + "pyodide.js");
+importScripts(PYODIDE_INDEX + "pyodide.js");
 
 async function setup() {
-  self.postMessage({ type: "status", text: "Loading Python (Pyodide)…" });
-  const pyodide = await loadPyodide({ indexURL: PYODIDE_URL });
-
-  self.postMessage({ type: "status", text: "Loading NumPy…" });
+  postMessage({ type: "status", text: `Loading Pyodide ${PYODIDE_VERSION}…` });
+  const pyodide = await loadPyodide({ indexURL: PYODIDE_INDEX });
+  postMessage({ type: "status", text: "Loading numpy…" });
   await pyodide.loadPackage("numpy");
 
-  self.postMessage({ type: "status", text: "Loading the firn model…" });
+  postMessage({ type: "status", text: "Loading the firn model…" });
+  const files = await (await fetch("firnmodel/manifest.json")).json();
   pyodide.FS.mkdirTree("/home/pyodide/firnmodel");
-  for (const name of PY_MODULES) {
-    const response = await fetch(`firnmodel/${name}`, { cache: "no-cache" });
-    if (!response.ok) throw new Error(`Could not load firnmodel/${name} (${response.status})`);
-    pyodide.FS.writeFile(`/home/pyodide/firnmodel/${name}`, await response.text());
+  for (const f of files) {
+    const src = await (await fetch(`firnmodel/${f}`)).text();
+    pyodide.FS.writeFile(`/home/pyodide/firnmodel/${f}`, src);
   }
-
-  // Thin glue: JSON in, JSON out.  All physics lives in the firnmodel package.
-  pyodide.runPython(`
-import sys, json
-sys.path.insert(0, "/home/pyodide")
-import firnmodel
-
-def run_json(params_json, progress_callback):
-    params = json.loads(params_json)
-    results = firnmodel.run(params, progress=progress_callback)
-    return json.dumps(firnmodel.to_jsonable(results))
-`);
-  self.postMessage({ type: "ready", pyodideVersion: pyodide.version });
+  pyodide.FS.writeFile("/home/pyodide/bridge.py", await (await fetch("bridge.py")).text());
+  pyodide.runPython("import sys; sys.path.insert(0, '/home/pyodide'); import bridge");
+  const defaults = JSON.parse(pyodide.runPython("bridge.default_params()"));
+  postMessage({ type: "ready", defaults, pyodideVersion: pyodide.version });
   return pyodide;
 }
 
-const pyodideReady = setup().catch((err) => {
-  self.postMessage({ type: "error", message: String(err) });
+const ready = setup().catch((err) => {
+  postMessage({ type: "error", text: "Failed to start Python: " + err });
   throw err;
 });
 
 self.onmessage = async (event) => {
   const msg = event.data;
   if (msg.type !== "run") return;
+  const pyodide = await ready;
   try {
-    const pyodide = await pyodideReady;
-    const runJson = pyodide.globals.get("run_json");
-    const progress = (fraction) => self.postMessage({ type: "progress", fraction });
-    const json = runJson(JSON.stringify(msg.params), progress);
-    runJson.destroy();
-    self.postMessage({ type: "result", json });
+    const t0 = performance.now();
+    const bridge = pyodide.globals.get("bridge");
+    let last = 0;
+    const progress = (frac) => {
+      const now = performance.now();
+      if (now - last > 100) { last = now; postMessage({ type: "progress", value: frac }); }
+    };
+    const text = bridge.run(JSON.stringify(msg.params), progress);
+    bridge.destroy();
+    const data = JSON.parse(text);
+    data.runtime_s = (performance.now() - t0) / 1000;
+    postMessage({ type: "result", data });
   } catch (err) {
-    self.postMessage({ type: "error", message: String(err) });
+    postMessage({ type: "error", text: String(err) });
   }
 };

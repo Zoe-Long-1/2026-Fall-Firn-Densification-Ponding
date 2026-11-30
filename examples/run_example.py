@@ -1,74 +1,52 @@
-"""Working example: run the default scenario without the web interface.
+"""Working example: a warm firn site with a buried ice lens.
 
-    python examples/run_example.py
-
-Prints a summary (compare with examples/expected_output.txt) and saves
-examples/example_output.png.  The default scenario is a firn column at
--16 deg C mean annual temperature that warms by 1 deg C per decade for
-40 years: meltwater first refreezes in the firn, then an ice slab forms
-and blocks it, and finally water ponds at the surface.
+Run from the repository root:   python examples/run_example.py
+Writes examples/example_output.png and prints summary numbers.
 """
-
 import os
 import sys
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from firnmodel import FirnColumn, FirnParams
 
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
+params = FirnParams(years=5, T_mean_C=-12.0, T_amp_C=14.0, warming_C_per_yr=0.4,
+                    accumulation=300.0, ice_lens_depth=3.0,
+                    ice_lens_thickness=0.3, runoff_tau_days=0.0)
+col = FirnColumn(params)
+res = col.run()
 
-import firnmodel  # noqa: E402
+t = res["t_days"] / 365.0
+z = res["z_m"]
+print(f"cumulative melt      : {res['cum_melt_mwe'][-1]:.3f} m w.e.")
+print(f"cumulative refrozen  : {res['cum_refrozen_mwe'][-1]:.3f} m w.e.")
+print(f"cumulative drainage  : {res['cum_drainage_mwe'][-1]:.3f} m w.e.")
+print(f"max surface pond     : {res['pond_m'].max():.3f} m")
+print(f"max liquid in column : {res['liquid_water_mwe'].max():.3f} m w.e.")
+print(f"firn air content     : {res['firn_air_m'][0]:.2f} -> {res['firn_air_m'][-1]:.2f} m")
+print(f"mass balance error   : {res['mass_balance_error_kg_m2']:.2e} kg m^-2")
 
-
-def main():
-    results = firnmodel.run()          # all default parameters
-    s = results["summary"]
-    p = results["params"]
-
-    print("Default scenario:", f"T_mean = {p['T_mean']} degC,",
-          f"warming = {p['warming_per_decade']} degC/decade,", f"{p['years']:.0f} years")
-    print(f"Total surface melt        {s['total_melt'] / 1000:8.2f} m w.e.")
-    print(f"Refrozen in the firn      {100 * s['refrozen_fraction']:8.1f} % of melt")
-    print(f"Runoff                    {100 * s['runoff_fraction']:8.1f} % of melt")
-    print(f"First surface pond        year {int(s['first_pond_year']) + 1}"
-          if s["first_pond_year"] is not None else "First surface pond        none")
-    print(f"Deepest pond              {s['pond_max']:8.2f} m")
-    print(f"Ice in upper 10 m (end)   {s['ice_upper_final']:8.2f} m")
-    print(f"Firn air content          {s['firn_air_content_initial']:8.2f} -> "
-          f"{s['firn_air_content_final']:.2f} m")
-    print(f"Water mass balance error  {s['mass_balance_relative_error']:8.1e} (relative)")
-
-    # Figure: final profiles and the pond time series
-    series = results["series"]
-    final = results["final"]
-    init = results["initial"]
-    init_z = 0.5 * (init["z_edges"][1:] + init["z_edges"][:-1])
-
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4.5))
-    axes[0].plot(init["rho"], init_z, "--", color="0.6", label="initial")
-    axes[0].plot(final["rho"], final["z_centers"], "k-", label="after 40 years")
-    axes[0].axvline(p["rho_impermeable"], color="tab:blue", ls=":", label="impermeable density")
-    axes[0].set(xlabel="Density (kg/m³)", ylabel="Depth (m)", ylim=(p["depth"], 0))
-    axes[0].legend(fontsize=8)
-
-    axes[1].plot(init["T"], init_z, "--", color="0.6", label="initial")
-    axes[1].plot(final["T"], final["z_centers"], "r-", label="after 40 years (midwinter)")
-    axes[1].set(xlabel="Temperature (°C)", ylabel="Depth (m)", ylim=(p["depth"], 0))
-    axes[1].legend(fontsize=8)
-
-    axes[2].fill_between(series["t_years"], series["pond_depth"], color="tab:blue", alpha=0.4)
-    axes[2].set(xlabel="Time (years)", ylabel="Surface pond depth (m)")
-    ax2 = axes[2].twinx()
-    ax2.plot(series["t_years"], series["ice_upper"], color="k", lw=1)
-    ax2.set_ylabel("Ice in upper 10 m (m)")
-    axes[2].set_title("Ponds (blue) appear after the ice slab (black) forms", fontsize=10)
-
-    plt.tight_layout()
-    out = os.path.join(HERE, "example_output.png")
-    plt.savefig(out, dpi=120)
-    print("Saved", out)
-
-
-if __name__ == "__main__":
-    main()
+fig, ax = plt.subplots(5, 1, figsize=(9, 13), sharex=True, constrained_layout=True)
+ax[0].plot(t, res["T_surface_C"], color="k", lw=0.8)
+ax[0].axhline(0, color="0.6", lw=0.6)
+ax[0].set_ylabel("Surface temperature (°C)")
+panels = [("T_C", "Temperature (°C)", "RdBu_r", (-25, 0)),
+          ("rho", "Density (kg m$^{-3}$)", "viridis", (350, 917)),
+          ("saturation", "Liquid saturation (fraction of pore space)", "Blues", (0, 1))]
+for a, (key, label, cmap, lim) in zip(ax[1:4], panels):
+    im = a.pcolormesh(t, z, res[key].T, cmap=cmap, vmin=lim[0], vmax=lim[1],
+                      shading="auto")
+    a.set_ylim(10, 0)
+    a.set_ylabel("Depth (m)")
+    fig.colorbar(im, ax=a, label=label)
+ax[4].plot(t, res["pond_m"], label="Surface pond depth (m)")
+ax[4].plot(t, res["liquid_water_mwe"], label="Liquid water in column (m w.e.)")
+ax[4].set_ylabel("Water (m)")
+ax[4].set_xlabel("Time (years)")
+ax[4].legend(frameon=False)
+out = os.path.join(os.path.dirname(__file__), "example_output.png")
+fig.savefig(out, dpi=130)
+print("saved", out)

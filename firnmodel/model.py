@@ -1,266 +1,327 @@
-"""Time loop that couples heat conduction, densification and meltwater.
-
-One time step (operator splitting: each process uses the latest values of
-the others, which is accurate because density changes far more slowly than
-temperature):
-
-    1. accumulation   new snow is added at the surface
-    2. surface BC     T_s = min(T_air, 0), or 0 deg C while a pond exists
-    3. heat           theta-method (Crank-Nicolson) solve of the heat equation
-    4. pond freezing  heat conducted from a pond into cold firn freezes pond
-                      water onto the surface; cold air freezes it from above
-    5. surface melt   degree-day melt removes ice from the top
-    6. densification  Herron-Langway, exact exponential update per layer
-    7. meltwater      refreezing, bucket percolation, perched water, ponding,
-                      runoff of the pond
-    8. regridding     split/merge the top layer, trim the base
-
-Water mass balance (checked every run):
-
-    melt = liquid stored + pond + refrozen + runoff + lateral + deep drainage
 """
+FirnColumn: 1-D firn model with densification, heat conduction, meltwater
+percolation/refreezing, ponding inside the column and ponding on the surface.
 
-import math
-import time
+The column is a stack of Lagrangian layers (each layer follows its own snow).
+Layer 0 is at the surface; z is positive downward.
 
+One time step (operator splitting):
+    1. accumulation         - new snow added to the top layer
+    2. heat conduction      - implicit finite-volume solve (heat.py)
+    3. surface melt         - degree-day model, removes ice from the top
+    4. water routing        - percolation, refreezing, ponding (hydrology.py)
+    5. pond freezing        - surface pond freezes when the surface is cold
+    6. densification        - Herron & Langway, or overburden-stress viscous
+                              compaction (densification.py)
+    7. layer bookkeeping    - split / merge layers
+"""
+from dataclasses import dataclass
 import numpy as np
 
-from . import densification, forcing, heat, hydrology
-from .column import initial_column
-from .params import (DAYS_PER_YEAR, L_FUSION, RHO_ICE, RHO_WATER,
-                     SECONDS_PER_DAY, make_params)
+from .constants import (RHO_ICE, RHO_WATER, T_MELT, L_FUSION,
+                        SEC_PER_DAY, SEC_PER_YEAR)
+from .heat import heat_step, conductivity_calonne, heat_capacity_ice
+from .densification import densify, densify_overburden, hl_steady_profile
+RHO_MERGE_TOL = 50.0   # layers closer than this in density may be merged [kg m^-3]
 
-ICE_DEPTH_WINDOW = 10.0   # depth range for the "ice in the upper firn" diagnostic [m]
-
-
-def _diagnostics(col, p):
-    """Column-integrated quantities used in the time series."""
-    h = col.h
-    edges = np.concatenate(([0.0], np.cumsum(h)))
-    centers = 0.5 * (edges[:-1] + edges[1:])
-    porosity = np.clip(1.0 - col.rho / RHO_ICE, 0.0, 1.0)
-    is_ice = (col.rho >= p["rho_impermeable"]) & (centers < ICE_DEPTH_WINDOW)
-    W_irr, _ = hydrology.storage_limits(col.m, col.rho, p["irreducible_saturation"])
-    return {
-        "firn_air_content": float(np.sum(porosity * h)),           # [m]
-        "ice_upper": float(np.sum(h[is_ice])),                     # [m]
-        "liquid_water": float(col.W.sum()),                        # [kg m^-2]
-        "perched_water": float(np.sum(np.maximum(col.W - W_irr, 0.0))),  # [kg m^-2]
-    }
+from .hydrology import (route_water, lateral_runoff, saturation_capacity,
+                        porosity)
 
 
-def _snapshot(col, t_days):
-    h = col.h
-    return {
-        "t_years": t_days / DAYS_PER_YEAR,
-        "z_edges": col.depth_edges(),
-        "T": col.T.copy(),
-        "rho": col.rho.copy(),
-        "water_percent": 100.0 * (col.W / RHO_WATER) / h,   # volumetric water content [%]
-    }
+@dataclass
+class FirnParams:
+    # --- domain and time stepping ---
+    depth: float = 20.0              # initial column depth [m]
+    dz: float = 0.1                  # initial / target layer thickness [m]
+    dt_days: float = 1.0             # time step [days]
+    years: float = 5.0               # simulation length [years]
+    theta: float = 1.0               # heat solver time weighting (1 = backward Euler)
+    # --- climate forcing ---
+    T_mean_C: float = -15.0          # mean annual surface temperature [degC]
+    T_amp_C: float = 18.0            # seasonal amplitude [degC]
+    warming_C_per_yr: float = 0.0    # linear trend in mean temperature [degC yr^-1]
+    accumulation: float = 300.0      # accumulation rate [kg m^-2 yr^-1 = mm w.e. yr^-1]
+    rho_snow: float = 350.0          # density of new snow [kg m^-3]
+    geothermal_flux: float = 0.0     # heat flux into the base of the column [W m^-2]; ~0.05 typical
+    ddf: float = 5.0                 # degree-day factor [kg m^-2 day^-1 K^-1]
+    # --- hydrology ---
+    s_wi: float = 0.02               # irreducible water saturation [-]
+    rho_impermeable: float = 830.0   # centre of permeable -> impermeable transition [kg m^-3]
+    # --- densification law ---
+    densification: str = "herron_langway"   # or "overburden" (Vionnet et al. 2012)
+    perm_width: float = 100.0        # width of that transition [kg m^-3]; 0 = hard threshold
+    free_drainage: bool = True       # water can leave through the bottom of the domain
+    percolation: str = "bucket"      # "bucket" (instant) or "advection" (finite speed)
+    percolation_speed: float = 1.0   # [m day^-1], used only by "advection"
+    runoff_tau_days: float = 0.0     # lateral runoff time scale for ponded water [days]; 0 = off
+    # --- optional pre-existing ice lens (to study perched ponding) ---
+    ice_lens_depth: float = 0.0      # depth of the top of the lens [m]; 0 = none
+    ice_lens_thickness: float = 0.3  # [m]
+    # --- output ---
+    out_every_days: float = 5.0      # output interval [days]
+    out_dz: float = 0.1              # spacing of the regular output depth grid [m]
 
 
-def run(params=None, T_init=None, progress=None):
-    """Run the firn model.
+class FirnColumn:
+    def __init__(self, params=None, surface_temperature=None):
+        """surface_temperature: optional callable t_seconds -> T [K] that
+        replaces the built-in sinusoidal forcing."""
+        self.p = p = params or FirnParams()
+        self._Ts_func = surface_temperature
+        n = int(round(p.depth / p.dz))
+        self.n_max = int(1.5 * n) + 10
+        self.dz = np.full(n, p.dz)
+        zc = self.z_centres()
+        self.rho = hl_steady_profile(zc, p.T_mean_C + 273.15,
+                                     p.accumulation / RHO_WATER, p.rho_snow)
+        if p.ice_lens_depth > 0.0:
+            lens = (zc >= p.ice_lens_depth) & \
+                   (zc < p.ice_lens_depth + p.ice_lens_thickness)
+            self.rho[lens] = RHO_ICE
+        self.T = np.full(n, p.T_mean_C + 273.15)
+        self.lw = np.zeros(n)            # liquid water [kg m^-2]
+        self.pond = 0.0                  # surface pond [kg m^-2]
+        self.t = 0.0                     # [s]
+        self.Ts = self.surface_temperature(0.0)
+        self.totals = dict(accumulation=0.0, melt=0.0, refrozen=0.0,
+                           pond_frozen=0.0, runoff=0.0, drainage=0.0)
+        self.mass0 = self.total_mass()
 
-    Parameters
-    ----------
-    params : dict of parameters overriding ``params.DEFAULTS``
-    T_init : optional initial temperature, an array (one value per layer) or a
-             function of depth z [m]; default is uniform T_mean
-    progress : optional callable progress(fraction) for the web interface
+    # ------------------------------------------------------------------ helpers
+    def z_centres(self):
+        return np.cumsum(self.dz) - 0.5 * self.dz
 
-    Returns
-    -------
-    dict of numpy arrays and floats (see README for the full list).
-    """
-    wall_start = time.time()
-    p = make_params(params)
-    dt_days = p["dt_days"]
-    dt = dt_days * SECONDS_PER_DAY
-    dt_years = dt_days / DAYS_PER_YEAR
-    n_steps = max(1, int(round(p["years"] * DAYS_PER_YEAR / dt_days)))
-    dz = p["dz"]
+    def total_mass(self):
+        """Ice + liquid water + surface pond [kg m^-2]."""
+        return float((self.rho * self.dz).sum() + self.lw.sum() + self.pond)
 
-    col = initial_column(p, T_init)
-    initial = _snapshot(col, 0.0)
+    def mass_balance_error(self):
+        """Mass not accounted for by the recorded fluxes [kg m^-2]."""
+        tt = self.totals
+        expected = self.mass0 + tt["accumulation"] - tt["runoff"] - tt["drainage"]
+        return self.total_mass() - expected
 
-    pond = 0.0                                   # surface pond [kg m^-2]
-    Ts_old = min(forcing.air_temperature(0.0, p), 0.0)
-    totals = dict(melt=0.0, refrozen=0.0, runoff=0.0, lateral=0.0, deep=0.0,
-                  accumulation=0.0)
+    def surface_temperature(self, t):
+        """Surface (air) temperature [K]; coldest at t = 0, warmest mid-year."""
+        if self._Ts_func is not None:
+            return float(self._Ts_func(t))
+        p = self.p
+        yr = t / SEC_PER_YEAR
+        return (273.15 + p.T_mean_C + p.warming_C_per_yr * yr
+                - p.T_amp_C * np.cos(2.0 * np.pi * yr))
 
-    names = ["t_years", "T_air", "T_surface", "melt", "pond_depth", "liquid_water",
-             "perched_water", "firn_air_content", "ice_upper",
-             "cum_melt", "cum_refrozen", "cum_runoff"]
-    series = {name: np.zeros(n_steps + 1) for name in names}
+    # --------------------------------------------------------------- processes
+    def _accumulate(self, dt, Ts):
+        """Add this step's snowfall at density rho_snow.
 
-    def record(k, T_air, Ts, melt_step):
-        d = _diagnostics(col, p)
-        series["t_years"][k] = k * dt_days / DAYS_PER_YEAR
-        series["T_air"][k] = T_air
-        series["T_surface"][k] = Ts
-        series["melt"][k] = melt_step / dt_days            # [mm w.e. per day]
-        series["pond_depth"][k] = pond / RHO_WATER          # [m]
-        series["liquid_water"][k] = d["liquid_water"]
-        series["perched_water"][k] = d["perched_water"]
-        series["firn_air_content"][k] = d["firn_air_content"]
-        series["ice_upper"][k] = d["ice_upper"]
-        series["cum_melt"][k] = totals["melt"]
-        series["cum_refrozen"][k] = totals["refrozen"]
-        series["cum_runoff"][k] = totals["runoff"] + totals["lateral"]
+        New snow is added to the top layer only if that layer is itself
+        fresh snow (similar density).  Otherwise it starts a new layer, so
+        low-density snow is not averaged into dense firn or ice below it.
+        """
+        p = self.p
+        dm = p.accumulation * dt / SEC_PER_YEAR
+        if dm <= 0.0:
+            return
+        T_new = min(Ts, T_MELT)
+        if abs(self.rho[0] - p.rho_snow) > RHO_MERGE_TOL:
+            self.dz = np.insert(self.dz, 0, dm / p.rho_snow)
+            self.rho = np.insert(self.rho, 0, p.rho_snow)
+            self.T = np.insert(self.T, 0, T_new)
+            self.lw = np.insert(self.lw, 0, 0.0)
+        else:
+            m0 = self.rho[0] * self.dz[0]
+            self.T[0] = (m0 * self.T[0] + dm * T_new) / (m0 + dm)
+            self.dz[0] += dm / p.rho_snow
+            self.rho[0] = (m0 + dm) / self.dz[0]
+        self.totals["accumulation"] += dm
 
-    record(0, forcing.air_temperature(0.0, p), Ts_old, 0.0)
-    snapshots = [initial]
-    next_snapshot = p["snapshot_every_days"]
-    report_every = max(1, n_steps // 100)
+    def _conduct(self, dt, Ts_old, Ts_new):
+        # the surface cannot be warmer than melting; a pond keeps it at 0 degC
+        top_old = min(Ts_old, T_MELT)
+        top_new = T_MELT if self.pond > 0.0 else min(Ts_new, T_MELT)
+        k = conductivity_calonne(self.rho)
+        rho_c = self.rho * heat_capacity_ice(self.T)
+        self.T = heat_step(self.T, self.dz, k, rho_c, dt, top_old, top_new,
+                           bottom="neumann", q_bot=self.p.geothermal_flux,
+                           theta=self.p.theta)
+        np.minimum(self.T, T_MELT, out=self.T)
 
-    for step in range(1, n_steps + 1):
-        t_new = step * dt_days
-        T_air_new = forcing.air_temperature(t_new, p)
-        T_air_mid = forcing.air_temperature(t_new - 0.5 * dt_days, p)
+    def _melt(self, dt, Ts):
+        """Degree-day melt.  Returns water released at the surface [kg m^-2]."""
+        M = self.p.ddf * max(Ts - T_MELT, 0.0) * dt / SEC_PER_DAY
+        water = 0.0
+        while M > 0.0:
+            m0 = self.rho[0] * self.dz[0]
+            if M >= m0 and len(self.dz) > 1:
+                # whole top layer melts; its liquid water is released too
+                water += m0 + self.lw[0]
+                self.totals["melt"] += m0
+                M -= m0
+                self._delete(0)
+            else:
+                M = min(M, 0.999 * m0)
+                self.dz[0] -= M / self.rho[0]
+                water += M
+                self.totals["melt"] += M
+                M = 0.0
+        return water
 
-        # 1. Accumulation of new snow at the surface temperature
-        if p["enable_accumulation"] and p["accumulation"] > 0.0:
-            snow = p["accumulation"] * RHO_WATER * dt_years
-            col.add_to_top(snow, p["rho_snow"], min(T_air_mid, 0.0), dz)
-            totals["accumulation"] += snow
+    def _freeze_pond(self, dt, Ts):
+        """Surface pond freezes onto the top layer as ice when it is cold."""
+        if self.pond <= 0.0:
+            return
+        # heat lost upward (degree-day analogue) + conducted into the firn below
+        up = self.p.ddf * max(T_MELT - Ts, 0.0) * dt / SEC_PER_DAY
+        k0 = conductivity_calonne(self.rho[0])
+        down = 2.0 * k0 / self.dz[0] * (T_MELT - self.T[0]) * dt / L_FUSION
+        F = min(self.pond, up + max(down, 0.0))
+        if F <= 0.0:
+            return
+        m0 = self.rho[0] * self.dz[0]
+        self.T[0] = (m0 * self.T[0] + F * T_MELT) / (m0 + F)
+        self.dz[0] += F / RHO_ICE
+        self.rho[0] = (m0 + F) / self.dz[0]
+        self.pond -= F
+        self.totals["pond_frozen"] += F
 
-        # 2. Surface boundary condition
-        Ts_new = 0.0 if pond > 0.0 else min(T_air_new, 0.0)
+    def _delete(self, i):
+        for name in ("dz", "rho", "T", "lw"):
+            setattr(self, name, np.delete(getattr(self, name), i))
 
-        # 3. Heat conduction (the PDE)
-        col.T, q_surface = heat.heat_step(col.T, col.m, col.h, col.rho,
-                                          Ts_old, Ts_new, dt, p["theta"])
+    def _merge(self, i):
+        """Merge layer i+1 into layer i (mass- and energy-conserving)."""
+        m_a, m_b = self.rho[i] * self.dz[i], self.rho[i + 1] * self.dz[i + 1]
+        self.T[i] = (m_a * self.T[i] + m_b * self.T[i + 1]) / (m_a + m_b)
+        self.dz[i] += self.dz[i + 1]
+        self.rho[i] = (m_a + m_b) / self.dz[i]
+        self.lw[i] += self.lw[i + 1]
+        self._delete(i + 1)
 
-        # 4. Pond freezing: from below by conduction into cold firn,
-        #    and from above when the air is below freezing
-        if pond > 0.0:
-            frozen = min(pond, max(q_surface, 0.0) * dt / L_FUSION)
-            frozen += min(pond - frozen, forcing.surface_freezing(T_air_mid, p, dt_days))
-            pond -= frozen
-            totals["refrozen"] += frozen
-            col.add_to_top(frozen, RHO_ICE, 0.0, dz)
+    def _regrid(self):
+        """Keep layers between 0.25 dz and 2 dz thick where possible.
 
-        # 5. Surface melt (degree-day) and melt of any layer warmer than 0 deg C
-        melt_step = forcing.surface_melt(T_air_mid, p, dt_days)
-        water_in = col.remove_from_top(melt_step) if melt_step > 0.0 else 0.0
-        internal_melt = hydrology.melt_warm_layers(col)
-        totals["melt"] += melt_step + internal_melt
+        Thin layers are merged only with a neighbour of similar density
+        (within RHO_MERGE_TOL), so distinct snow, firn and ice layers are not
+        averaged together.
+        """
+        p = self.p
+        if self.dz[0] > 2.0 * p.dz:                 # split a thick top layer
+            for name in ("dz", "lw"):
+                a = getattr(self, name)
+                setattr(self, name, np.insert(a, 0, 0.5 * a[0]))
+                getattr(self, name)[1] *= 0.5
+            self.rho = np.insert(self.rho, 0, self.rho[0])
+            self.T = np.insert(self.T, 0, self.T[0])
+        thin = np.nonzero(self.dz[:-1] < 0.25 * p.dz)[0]
+        for i in thin[::-1]:                        # deepest first keeps indices valid
+            if i + 1 < len(self.dz) and \
+                    abs(self.rho[i] - self.rho[i + 1]) < RHO_MERGE_TOL:
+                self._merge(i)
+        while len(self.dz) > self.n_max:            # keep the layer count bounded
+            self._merge(len(self.dz) - 2)
 
-        # 6. Densification
-        if p["enable_densification"]:
-            col.rho = densification.densify(col.rho, col.T, p["accumulation"], dt_years)
-            # Liquid water cannot exceed the shrinking pore space; excess moves on.
-            _, W_max = hydrology.storage_limits(col.m, col.rho, 0.0)
-            squeezed = np.maximum(col.W - W_max, 0.0)
-            col.W = col.W - squeezed
-            water_in += float(squeezed.sum())
+    # --------------------------------------------------------------- time step
+    def step(self, dt):
+        p = self.p
+        Ts_old = self.Ts
+        Ts_new = self.surface_temperature(self.t + dt)
 
-        # 7. Meltwater: refreeze stored water, then route new water down
-        totals["refrozen"] += hydrology.refreeze(col)
-        routed = hydrology.percolate(col, water_in + pond, p)
-        totals["refrozen"] += routed["refrozen"]
-        totals["lateral"] += routed["lateral"]
-        totals["deep"] += routed["deep"]
-        pond = routed["pond"]
-        runoff = pond * (1.0 - math.exp(-p["runoff_rate"] * dt_days))
-        pond -= runoff
-        totals["runoff"] += runoff
+        self._accumulate(dt, Ts_new)
+        self._conduct(dt, Ts_old, Ts_new)
 
-        # 8. Regridding
-        col.regrid_top(dz)
-        totals["deep"] += col.regrid_bottom(p["depth"], dz)
+        q_surface = self._melt(dt, Ts_new) + self.pond
+        self.pond = 0.0
+        if q_surface > 0.0 or self.lw.any():
+            out = route_water(self.T, self.rho, self.dz, self.lw, q_surface,
+                              dt, p.percolation_speed / SEC_PER_DAY,
+                              s_wi=p.s_wi, rho_imp=p.rho_impermeable,
+                              free_drainage=p.free_drainage,
+                              perm_width=p.perm_width,
+                              scheme=p.percolation)
+            self.pond = out["pond"]
+            self.totals["refrozen"] += out["refrozen"]
+            self.totals["drainage"] += out["drainage"]
+            tau = p.runoff_tau_days * SEC_PER_DAY
+            if tau > 0.0:
+                r = lateral_runoff(self.rho, self.dz, self.lw, p.s_wi, dt, tau)
+                r_pond = self.pond * (1.0 - np.exp(-dt / tau))
+                self.pond -= r_pond
+                self.totals["runoff"] += r + r_pond
 
-        Ts_old = Ts_new
-        record(step, T_air_new, Ts_new, melt_step + internal_melt)
-        if t_new >= next_snapshot - 1e-9 or step == n_steps:
-            snapshots.append(_snapshot(col, t_new))
-            next_snapshot += p["snapshot_every_days"]
-        if progress is not None and (step % report_every == 0 or step == n_steps):
-            progress(step / n_steps)
+        self._freeze_pond(dt, Ts_new)
+        # densification conserves each layer's ice mass: as rho rises, dz shrinks
+        mass = self.rho * self.dz
+        if p.densification == "herron_langway":
+            new_rho = densify(self.rho, self.T, p.accumulation / RHO_WATER, dt)
+        elif p.densification == "overburden":
+            new_rho = densify_overburden(self.rho, self.T, self.dz, self.lw,
+                                         self.pond, dt)
+        else:
+            raise ValueError("densification must be 'herron_langway' or 'overburden'")
+        self.rho = np.minimum(new_rho, RHO_ICE)
+        self.dz = mass / self.rho
+        self._regrid()
 
-    # ---------------------------------------------------------------- outputs
-    stored = float(col.W.sum())
-    water_out = (stored + pond + totals["refrozen"] + totals["runoff"]
-                 + totals["lateral"] + totals["deep"])
-    balance_error = abs(totals["melt"] - water_out)
-    relative_error = balance_error / totals["melt"] if totals["melt"] > 0 else 0.0
+        self.t += dt
+        self.Ts = Ts_new
 
-    pond_series = series["pond_depth"]
-    ponded = np.nonzero(pond_series > 1e-3)[0]
-    first_pond_year = float(series["t_years"][ponded[0]]) if len(ponded) else None
+    # ------------------------------------------------------------------- run
+    def run(self, progress=None):
+        """Run the full simulation.  Returns a dict of numpy arrays (see keys).
 
-    annual = _annual_totals(series, dt_days)
+        progress: optional callable(fraction) for UI progress reporting.
+        """
+        p = self.p
+        dt = p.dt_days * SEC_PER_DAY
+        nsteps = int(round(p.years * SEC_PER_YEAR / dt))
+        every = max(1, int(round(p.out_every_days / p.dt_days)))
+        z_out = np.arange(0.5 * p.out_dz, p.depth, p.out_dz)
 
-    melt_total = totals["melt"]
-    summary = {
-        "total_melt": melt_total,                                  # [kg m^-2]
-        "total_refrozen": totals["refrozen"],
-        "total_runoff": totals["runoff"] + totals["lateral"],
-        "deep_drainage": totals["deep"],
-        "liquid_water_final": stored,
-        "pond_final": pond / RHO_WATER,                             # [m]
-        "pond_max": float(pond_series.max()),                       # [m]
-        "first_pond_year": first_pond_year,
-        "refrozen_fraction": totals["refrozen"] / melt_total if melt_total > 0 else 0.0,
-        "runoff_fraction": (totals["runoff"] + totals["lateral"]) / melt_total
-                           if melt_total > 0 else 0.0,
-        "ice_upper_final": float(series["ice_upper"][-1]),          # [m]
-        "firn_air_content_initial": float(series["firn_air_content"][0]),
-        "firn_air_content_final": float(series["firn_air_content"][-1]),
-        "mass_balance_error": balance_error,                        # [kg m^-2]
-        "mass_balance_relative_error": relative_error,
-        "n_steps": n_steps,
-        "n_layers_final": col.n,
-        "runtime_seconds": time.time() - wall_start,
-    }
+        rec = {k: [] for k in ("t_days", "T_C", "rho", "saturation",
+                               "T_surface_C", "pond_m", "liquid_water_mwe",
+                               "firn_air_m", "cum_melt_mwe", "cum_refrozen_mwe",
+                               "cum_runoff_mwe", "cum_drainage_mwe")}
 
-    return {
-        "params": p,
-        "series": series,
-        "annual": annual,
-        "snapshots": snapshots,
-        "initial": initial,
-        "final": {
-            "z_edges": col.depth_edges(),
-            "z_centers": col.depth_centers(),
-            "T": col.T.copy(),
-            "rho": col.rho.copy(),
-            "W": col.W.copy(),
-            "h": col.h,
-        },
-        "summary": summary,
-    }
+        def record():
+            zc = self.z_centres()
+            cap = saturation_capacity(self.rho, self.dz)
+            sat = np.divide(self.lw, cap, out=np.zeros_like(cap), where=cap > 0)
+            below = z_out > zc[-1] + 0.5 * self.dz[-1]
+            for key, val in (("T_C", self.T - 273.15), ("rho", self.rho),
+                             ("saturation", sat)):
+                prof = np.interp(z_out, zc, val)
+                prof[below] = np.nan
+                rec[key].append(prof)
+            tt = self.totals
+            rec["t_days"].append(self.t / SEC_PER_DAY)
+            rec["T_surface_C"].append(self.Ts - 273.15)
+            rec["pond_m"].append(self.pond / RHO_WATER)
+            rec["liquid_water_mwe"].append(self.lw.sum() / RHO_WATER)
+            rec["firn_air_m"].append(float((porosity(self.rho) * self.dz).sum()))
+            rec["cum_melt_mwe"].append(tt["melt"] / RHO_WATER)
+            rec["cum_refrozen_mwe"].append(
+                (tt["refrozen"] + tt["pond_frozen"]) / RHO_WATER)
+            rec["cum_runoff_mwe"].append(tt["runoff"] / RHO_WATER)
+            rec["cum_drainage_mwe"].append(tt["drainage"] / RHO_WATER)
 
+        record()
+        for s in range(1, nsteps + 1):
+            self.step(dt)
+            if s % every == 0 or s == nsteps:
+                record()
+                if progress is not None:
+                    progress(s / nsteps)
 
-def _annual_totals(series, dt_days):
-    """Melt, refreezing and runoff in each model year [kg m^-2 = mm w.e.]."""
-    t = series["t_years"]
-    n_years = int(math.floor(t[-1] + 1e-9))
-    years, melt, refrozen, runoff = [], [], [], []
-    for y in range(n_years):
-        i0 = int(np.searchsorted(t, y - 1e-9))
-        i1 = int(np.searchsorted(t, y + 1 - 1e-9))
-        i1 = min(i1, len(t) - 1)
-        years.append(y + 1)
-        melt.append(series["cum_melt"][i1] - series["cum_melt"][i0])
-        refrozen.append(series["cum_refrozen"][i1] - series["cum_refrozen"][i0])
-        runoff.append(series["cum_runoff"][i1] - series["cum_runoff"][i0])
-    return {"year": np.array(years), "melt": np.array(melt),
-            "refrozen": np.array(refrozen), "runoff": np.array(runoff)}
+        out = {k: np.array(v) for k, v in rec.items()}
+        out["z_m"] = z_out
+        out["mass_balance_error_kg_m2"] = self.mass_balance_error()
+        # > 1 means summer melt removes more than a year's snowfall: the
+        # low-density snow/firn at the top cannot survive
+        acc = self.totals["accumulation"]
+        out["melt_to_accumulation"] = self.totals["melt"] / acc if acc > 0 else np.inf
+        return out
 
 
-def to_jsonable(obj, decimals=4):
-    """Convert results to plain Python lists and floats for JSON (web interface)."""
-    if isinstance(obj, dict):
-        return {k: to_jsonable(v, decimals) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [to_jsonable(v, decimals) for v in obj]
-    if isinstance(obj, np.ndarray):
-        return np.round(obj.astype(float), decimals).tolist()
-    if isinstance(obj, (np.floating, float)):
-        return float(obj) if math.isfinite(obj) else None
-    if isinstance(obj, np.integer):
-        return int(obj)
-    return obj
+def run_model(**kwargs):
+    """Convenience wrapper: run_model(T_mean_C=-10, years=3, ...) -> results dict."""
+    return FirnColumn(FirnParams(**kwargs)).run()
