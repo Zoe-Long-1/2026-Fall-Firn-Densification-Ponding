@@ -38,3 +38,11 @@ def test_initial_density_profile_is_monotonic():
     z = np.linspace(0, 100, 500)
     rho = hl_steady_profile(z, 250.0, 0.3, 350.0)
     assert np.all(np.diff(rho) > 0) and rho[0] == 350.0 and rho[-1] < 917.0
+
+
+def test_thin_ice_lens_is_not_lost():
+    # a lens thinner than the layer thickness still makes one ice layer
+    col = FirnColumn(FirnParams(dz=0.2, ice_lens_depth=3.0, ice_lens_thickness=0.1))
+    assert (col.rho == 917.0).sum() == 1
+    zc = col.z_centres()[col.rho == 917.0][0]
+    assert zc - 0.1 - 1e-9 <= 3.0 <= zc + 0.1 + 1e-9   # that layer contains 3.0 m

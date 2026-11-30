@@ -33,7 +33,7 @@ Worker), the test suite and the verification notebook.
 
 ```bash
 pip install -r requirements.txt
-python -m pytest                       # 18 tests
+python -m pytest tests                 # 19 tests
 python examples/run_example.py         # writes examples/example_output.png
 ```
 
@@ -63,9 +63,17 @@ mass balance error   : ~1e-11 kg m^-2
 
 In the first summer meltwater perches on the lens, then refreezes into an ice
 slab. From the second summer onward the slab blocks percolation and a surface
-pond forms each summer. The same case is the default scenario in the web app.
+pond forms each summer. The same case is the "Buried ice lens: perched water"
+scenario in the web app.
 
 ## Running the web app
+
+The app has five scenario buttons (warming with slab and pond formation, dry
+snow zone, percolation zone, runoff zone with surface lakes, buried ice lens),
+slider controls for every model parameter, summary tiles, depth profiles of
+temperature, density and liquid water with a time slider, time series of
+ponded and stored water and of firn air content, an annual water budget, the
+climate forcing, and a description of the model.
 
 The site needs no server-side code. Locally:
 
@@ -187,14 +195,4 @@ The same checks run as `tests/` in GitHub Actions before each deployment.
 
 ## AI-use statement
 
-*Draft. Edit so it describes what you actually did.*
-
-This project was developed with Claude (Anthropic), used as a coding agent
-through claude.ai. Claude drafted the simulation package, tests, web interface,
-Web Worker integration, deployment workflow and verification notebook from my
-project description and the course requirements. I directed the modelling
-choices (for example, switching between bucket and finite-speed percolation,
-adding gradual permeability, the overburden densification option and a basal
-heat flux), questioned results that looked unphysical, reviewed the code and
-checked the verification results. I am responsible for the scientific content
-and its correctness.
+See [`AI_STATEMENT.md`](AI_STATEMENT.md).

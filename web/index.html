@@ -3,133 +3,109 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Firn column model: densification, meltwater and ponding</title>
+  <title>Firn meltwater model</title>
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
   <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" charset="utf-8"></script>
 </head>
 <body>
-<header>
-  <h1>Firn column model</h1>
-  <p class="lede">
-    1-D firn column with heat conduction (implicit finite volumes), densification,
-    meltwater percolation and refreezing, ponding on impermeable layers inside the
-    column, and ponding on the surface. Python runs in your browser with Pyodide.
-  </p>
-</header>
-
-<main>
-  <aside id="controls">
-    <div class="preset">
-      <label for="preset">Scenario</label>
-      <select id="preset">
-        <option value="dry">Dry firn (no melt)</option>
-        <option value="percolation" selected>Percolation zone with buried ice lens</option>
-        <option value="heavy">Heavy melt: ice slab and surface pond</option>
-        <option value="custom">Custom</option>
-      </select>
+  <header>
+    <div>
+      <h1>Firn meltwater model</h1>
+      <p class="tagline">When does firn stop absorbing meltwater and start ponding it?</p>
     </div>
+    <nav>
+      <a href="#about">About the model</a>
+      <a id="repo-link" href="https://github.com/">Source code and verification</a>
+    </nav>
+  </header>
 
-    <form id="params">
-      <fieldset>
-        <legend>Climate</legend>
-        <label>Mean surface temperature <span class="u">°C</span>
-          <input name="T_mean_C" type="number" step="0.5" min="-50" max="0"></label>
-        <label>Seasonal amplitude <span class="u">°C</span>
-          <input name="T_amp_C" type="number" step="0.5" min="0" max="30"></label>
-        <label>Warming trend <span class="u">°C / yr</span>
-          <input name="warming_C_per_yr" type="number" step="0.05" min="-1" max="2"></label>
-        <label>Snowfall <span class="u">kg m⁻² yr⁻¹</span>
-          <input name="accumulation" type="number" step="10" min="0" max="3000"></label>
-        <label>Fresh snow density <span class="u">kg m⁻³</span>
-          <input name="rho_snow" type="number" step="10" min="100" max="550"></label>
-        <label>Degree-day factor <span class="u">kg m⁻² day⁻¹ K⁻¹</span>
-          <input name="ddf" type="number" step="0.5" min="0" max="20"></label>
-        <label>Basal (geothermal) heat flux <span class="u">W m⁻²</span>
-          <input name="geothermal_flux" type="number" step="0.01" min="0" max="1"></label>
-      </fieldset>
+  <main>
+    <aside id="controls">
+      <section>
+        <h2>Scenarios</h2>
+        <div id="presets" class="preset-list"></div>
+      </section>
+      <div id="control-groups"></div>
+      <button id="run-button" type="button">Run simulation</button>
+      <div class="progress"><div id="progress-bar"></div></div>
+      <p id="status" class="status">Starting Python…</p>
+    </aside>
 
-      <fieldset>
-        <legend>Densification</legend>
-        <label>Law
-          <select name="densification">
-            <option value="herron_langway">Herron &amp; Langway (1980)</option>
-            <option value="overburden">Overburden stress (Vionnet et al. 2012)</option>
-          </select></label>
-      </fieldset>
+    <section id="results">
+      <div id="summary" class="tiles"></div>
 
-      <fieldset>
-        <legend>Meltwater</legend>
-        <label>Percolation scheme
-          <select name="percolation">
-            <option value="bucket">Bucket (instant)</option>
-            <option value="advection">Finite speed (advection)</option>
-          </select></label>
-        <label>Percolation speed <span class="u">m day⁻¹</span>
-          <input name="percolation_speed" type="number" step="0.1" min="0.01" max="20"></label>
-        <label>Irreducible water saturation <span class="u">fraction</span>
-          <input name="s_wi" type="number" step="0.01" min="0" max="0.2"></label>
-        <label>Impermeable density (centre) <span class="u">kg m⁻³</span>
-          <input name="rho_impermeable" type="number" step="5" min="600" max="917"></label>
-        <label>Permeability transition width <span class="u">kg m⁻³</span>
-          <input name="perm_width" type="number" step="10" min="0" max="300"></label>
-        <label>Lateral runoff time scale <span class="u">days (0 = off)</span>
-          <input name="runoff_tau_days" type="number" step="1" min="0" max="1000"></label>
-        <label class="check"><input name="free_drainage" type="checkbox"> Water drains out of the base</label>
-        <label>Ice lens depth <span class="u">m (0 = none)</span>
-          <input name="ice_lens_depth" type="number" step="0.5" min="0" max="50"></label>
-        <label>Ice lens thickness <span class="u">m</span>
-          <input name="ice_lens_thickness" type="number" step="0.1" min="0.1" max="5"></label>
-      </fieldset>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Depth profiles</h2>
+          <div class="time-control">
+            <label for="time-slider">Time</label>
+            <input id="time-slider" type="range" min="0" max="0" value="0" step="1">
+            <span id="time-label">–</span>
+          </div>
+        </div>
+        <div class="profiles">
+          <div id="plot-T" class="plot profile"></div>
+          <div id="plot-rho" class="plot profile"></div>
+          <div id="plot-water" class="plot profile"></div>
+        </div>
+        <p class="caption">Solid: selected time. Dashed grey: initial state. The dotted line on the density plot is the
+          impermeable density; firn denser than this blocks meltwater.</p>
+      </div>
 
-      <fieldset>
-        <legend>Domain and numerics</legend>
-        <label>Column depth <span class="u">m</span>
-          <input name="depth" type="number" step="1" min="2" max="60"></label>
-        <label>Layer thickness <span class="u">m</span>
-          <input name="dz" type="number" step="0.01" min="0.05" max="1"></label>
-        <label>Time step <span class="u">days</span>
-          <input name="dt_days" type="number" step="0.25" min="0.25" max="5"></label>
-        <label>Simulation length <span class="u">years</span>
-          <input name="years" type="number" step="1" min="1" max="30"></label>
-        <label>Heat solver θ <span class="u">1 = backward Euler, 0.5 = Crank–Nicolson</span>
-          <input name="theta" type="number" step="0.5" min="0.5" max="1"></label>
-      </fieldset>
-    </form>
+      <div class="panel">
+        <h2>Surface and stored water</h2>
+        <div id="plot-water-series" class="plot series"></div>
+      </div>
 
-    <button id="run" disabled>Starting Python…</button>
-    <div id="progress"><div id="bar"></div></div>
-    <p id="status">Loading…</p>
-  </aside>
+      <div class="panel">
+        <h2>Firn storage capacity</h2>
+        <div id="plot-firn-series" class="plot series"></div>
+      </div>
 
-  <section id="results">
-    <div id="summary" class="summary"></div>
-    <div id="plot-forcing" class="plot short"></div>
-    <div id="plot-T" class="plot"></div>
-    <div id="plot-rho" class="plot"></div>
-    <div id="plot-sat" class="plot"></div>
-    <div id="plot-water" class="plot short"></div>
-    <div id="plot-budget" class="plot short"></div>
-    <div class="row">
-      <div id="plot-prof-rho" class="plot tall"></div>
-      <div id="plot-prof-T" class="plot tall"></div>
-    </div>
-    <details class="notes">
-      <summary>Model notes and limitations</summary>
-      <ul>
-        <li>Heat: ρc ∂T/∂t = ∂/∂z(k ∂T/∂z), finite volumes on moving layers, θ-scheme, Thomas algorithm.
-            Top: surface temperature capped at 0 °C (0 °C under a pond). Base: prescribed heat flux.</li>
-        <li>Melt: degree-day model. Refreezing is limited by each layer's cold content and pore space; latent heat warms the layer.</li>
-        <li>Ponding: water beyond full saturation backs up above low-permeability layers (perched water table) and onto the surface.</li>
-        <li>Depth is measured from the current surface, so melt makes features appear to rise and snowfall makes them sink.</li>
-        <li>Herron &amp; Langway represents overburden only through the accumulation rate (steady-state assumption).</li>
-      </ul>
-    </details>
-  </section>
-</main>
-<footer>
-  Simulation code: <code>firnmodel/</code> (Python + numpy). Verification: <code>notebooks/verification.ipynb</code>.
-  <span id="pyver"></span>
-</footer>
-<script src="main.js"></script>
+      <div class="panel">
+        <h2>Annual water budget</h2>
+        <div id="plot-annual" class="plot series"></div>
+      </div>
+
+      <div class="panel">
+        <h2>Climate forcing</h2>
+        <div id="plot-forcing" class="plot series"></div>
+      </div>
+
+      <div class="panel" id="about">
+        <h2>About the model</h2>
+        <p>A one-dimensional column of firn (compacting snow on an ice sheet) is forced by a seasonal air
+          temperature. The model solves the <strong>heat equation</strong></p>
+        <p class="equation">&rho; c &part;T/&part;t = &part;/&part;z ( k(&rho;) &part;T/&part;z )</p>
+        <p>with an implicit finite-volume method (backward Euler by default, Crank&ndash;Nicolson optional) on
+          layers that move down as new snow is buried, solved with the Thomas tridiagonal algorithm. The surface
+          temperature is the air temperature capped at 0&nbsp;&deg;C (or 0&nbsp;&deg;C while a pond exists); the
+          base has a prescribed heat flux (zero by default). Coupled to the heat equation:</p>
+        <ul>
+          <li><strong>Densification</strong>: either Herron and Langway (1980), where each layer compacts at a rate
+            that increases with temperature and accumulation, or an <em>overburden</em> law (Vionnet et al., 2012)
+            driven by the weight of the snow, ice and water above each layer.</li>
+          <li><strong>Melt</strong>: a degree-day model melts the surface when the air is above 0&nbsp;&deg;C.</li>
+          <li><strong>Percolation and refreezing</strong>: meltwater moves down layer by layer (instantly with the
+            bucket scheme, or at a finite speed with the advection option), refreezing where the firn is cold.
+            Refreezing releases latent heat, which warms the layer, and adds ice.</li>
+          <li><strong>Permeability</strong>: layers become less permeable gradually as their density approaches the
+            impermeable density, over the chosen transition width (0 = a sharp cut-off).</li>
+          <li><strong>Perched water and ponds</strong>: water that cannot drain fills the firn above low-permeability
+            layers. When that water reaches the surface, a pond forms; it re-infiltrates when it can, freezes in
+            winter and drains at the runoff time scale.</li>
+          <li><strong>Fresh snow</strong> is kept in its own layer, so low-density snow is not averaged into the
+            dense firn or ice below it.</li>
+        </ul>
+        <p>Python runs in your browser through Pyodide; nothing is sent to a server. The verification notebook in
+          the repository compares the solver with analytical solutions (heat-equation decay and steady state,
+          latent heat of refreezing, the Herron&ndash;Langway steady-state profile, the overburden law and the
+          wetting-front speed).</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="main.js"></script>
 </body>
 </html>

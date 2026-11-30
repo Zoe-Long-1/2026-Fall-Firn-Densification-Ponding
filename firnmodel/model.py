@@ -75,8 +75,12 @@ class FirnColumn:
         self.rho = hl_steady_profile(zc, p.T_mean_C + 273.15,
                                      p.accumulation / RHO_WATER, p.rho_snow)
         if p.ice_lens_depth > 0.0:
+            # layers whose centre lies in the lens; always at least the layer
+            # containing the lens top, so a lens thinner than dz is not lost
             lens = (zc >= p.ice_lens_depth) & \
                    (zc < p.ice_lens_depth + p.ice_lens_thickness)
+            top = int(min(n - 1, np.floor(p.ice_lens_depth / p.dz + 1e-9)))
+            lens[top] = True
             self.rho[lens] = RHO_ICE
         self.T = np.full(n, p.T_mean_C + 273.15)
         self.lw = np.zeros(n)            # liquid water [kg m^-2]
@@ -266,10 +270,12 @@ class FirnColumn:
         self.Ts = Ts_new
 
     # ------------------------------------------------------------------- run
-    def run(self, progress=None):
+    def run(self, progress=None, on_record=None):
         """Run the full simulation.  Returns a dict of numpy arrays (see keys).
 
-        progress: optional callable(fraction) for UI progress reporting.
+        progress:  optional callable(fraction) for UI progress reporting.
+        on_record: optional callable(column) called at every output time, e.g.
+                   to save layer-by-layer profiles; it must not modify the column.
         """
         p = self.p
         dt = p.dt_days * SEC_PER_DAY
@@ -305,10 +311,14 @@ class FirnColumn:
             rec["cum_drainage_mwe"].append(tt["drainage"] / RHO_WATER)
 
         record()
+        if on_record is not None:
+            on_record(self)
         for s in range(1, nsteps + 1):
             self.step(dt)
             if s % every == 0 or s == nsteps:
                 record()
+                if on_record is not None:
+                    on_record(self)
                 if progress is not None:
                     progress(s / nsteps)
 

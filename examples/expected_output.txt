@@ -1,9 +1,10 @@
-Default scenario: T_mean = -16.0 degC, warming = 1.0 degC/decade, 40 years
-Total surface melt            8.91 m w.e.
-Refrozen in the firn          63.4 % of melt
-Runoff                        36.6 % of melt
-First surface pond        year 27
-Deepest pond                  0.20 m
-Ice in upper 10 m (end)       3.73 m
-Firn air content             11.24 -> 6.30 m
-Water mass balance error   6.1e-16 (relative)
+Expected output of: python examples/run_example.py
+(T_mean -12 degC, amplitude 14 degC, warming 0.4 degC/yr, ice lens at 3 m, 5 years)
+
+cumulative melt      : 3.899 m w.e.
+cumulative refrozen  : 3.899 m w.e.
+cumulative drainage  : 0.000 m w.e.
+max surface pond     : 0.536 m
+max liquid in column : 0.399 m w.e.
+firn air content     : 8.23 -> 5.52 m
+mass balance error   : -3.27e-11 kg m^-2
