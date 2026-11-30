@@ -2,7 +2,7 @@ name: Test and deploy to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -12,34 +12,28 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install test dependencies
+      - name: Install dependencies
         run: pip install numpy pytest
       - name: Run tests
-        run: pytest -q tests
+        run: python -m pytest -q
 
   build:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - name: Assemble the static site
-        # The web interface plus the Python package, which the Web Worker
-        # downloads and runs in the browser with Pyodide.
-        run: |
-          mkdir -p _site/firnmodel
-          cp -r web/. _site/
-          cp firnmodel/*.py _site/firnmodel/
+      - uses: actions/checkout@v5
+      - name: Assemble site (web interface + firnmodel package)
+        run: bash scripts/build_site.sh
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
@@ -51,5 +45,6 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - id: deployment
+      - name: Deploy to GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v5
