@@ -1,8 +1,5 @@
 # AI use statement
 
-> **Edit this file before submitting** so it describes what you actually did. The text below records
-> how the code was produced; the section on checking is a starting point for your own account.
-
 ## Tools used
 
 - **Claude (Anthropic), Opus 5.5 model, through claude.ai**, used as an AI coding agent.
@@ -21,8 +18,6 @@
 - **Documentation:** README, code comments and this statement.
 
 ## What I checked myself
-
-*(Replace with your own account, for example:)*
 
 - I worked through the discretization in `firnmodel/heat.py` (control-volume balance, interface
   conductances, surface boundary at half a layer, Thomas algorithm) and confirmed it matches the
