@@ -63,14 +63,15 @@ mass balance error   : ~1e-11 kg m^-2
 
 In the first summer meltwater perches on the lens, then refreezes into an ice
 slab. From the second summer onward the slab blocks percolation and a surface
-pond forms each summer. The same case is the "Buried ice lens: perched water"
-scenario in the web app.
+pond forms each summer.
 
 ## Running the web app
 
-The app has five scenario buttons (warming with slab and pond formation, dry
-snow zone, percolation zone, runoff zone with surface lakes, buried ice lens),
-slider controls for every model parameter, summary tiles, depth profiles of
+The app has two scenario buttons: a warming scenario typical of the Greenland
+percolation zone or coastal Antarctica (mean −16 °C, 400 mm w.e./yr, +0.1 °C/yr
+for 40 years: meltwater refreezes, ice slabs form, then surface ponds and
+runoff), and a dry-snow-zone scenario for the East Antarctic plateau (Dome C:
+mean −54 °C, 35 mm w.e./yr, no melt). It has slider controls for every model parameter, summary tiles, depth profiles of
 temperature, density and liquid water with a time slider, time series of
 ponded and stored water and of firn air content, an annual water budget, the
 climate forcing, and a description of the model.

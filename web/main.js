@@ -11,11 +11,11 @@ const CONTROL_GROUPS = [
   {
     title: "Climate",
     controls: [
-      { key: "T_mean_C", label: "Mean annual air temperature", unit: "°C", min: -30, max: -2, step: 0.5, decimals: 1 },
+      { key: "T_mean_C", label: "Mean annual air temperature", unit: "°C", min: -60, max: -2, step: 0.5, decimals: 1 },
       { key: "T_amp_C", label: "Seasonal amplitude", unit: "°C", min: 0, max: 25, step: 0.5, decimals: 1,
         hint: "Summer peak = mean + amplitude" },
       { key: "warming_C_per_yr", label: "Warming trend", unit: "°C/yr", min: 0, max: 0.5, step: 0.01, decimals: 2 },
-      { key: "accumulation", label: "Snow accumulation", unit: "mm w.e./yr", min: 50, max: 1000, step: 25, decimals: 0 },
+      { key: "accumulation", label: "Snow accumulation", unit: "mm w.e./yr", min: 20, max: 1000, step: 5, decimals: 0 },
       { key: "rho_snow", label: "Fresh snow density", unit: "kg/m³", min: 200, max: 500, step: 10, decimals: 0 },
       { key: "geothermal_flux", label: "Basal heat flux", unit: "W/m²", min: 0, max: 0.2, step: 0.01, decimals: 2,
         hint: "Heat entering the base of the column (geothermal ≈ 0.05)" },
@@ -44,9 +44,6 @@ const CONTROL_GROUPS = [
         hint: "Layers close up gradually over this density range; 0 = sharp cut-off" },
       { key: "free_drainage", label: "Base of the column", type: "select", parse: BOOL,
         options: [["true", "Water drains out of the base"], ["false", "Impermeable (glacier ice below)"]] },
-      { key: "ice_lens_depth", label: "Buried ice lens depth", unit: "m", min: 0, max: 10, step: 0.5, decimals: 1,
-        hint: "0 = no lens at the start" },
-      { key: "ice_lens_thickness", label: "Ice lens thickness", unit: "m", min: 0.1, max: 2, step: 0.1, decimals: 1 },
     ],
   },
   {
@@ -62,21 +59,27 @@ const CONTROL_GROUPS = [
   },
 ];
 
+// Defaults = the warming scenario. Every preset sets all of these.
 const BASE = {
-  T_mean_C: -16, T_amp_C: 15, warming_C_per_yr: 0.1, accumulation: 300, rho_snow: 350, geothermal_flux: 0,
+  T_mean_C: -16, T_amp_C: 15, warming_C_per_yr: 0.1, accumulation: 400, rho_snow: 350, geothermal_flux: 0,
   densification: "herron_langway",
   ddf: 5, percolation: "bucket", percolation_speed: 1.0, runoff_tau_days: 20, s_wi: 0.05,
-  rho_impermeable: 830, perm_width: 100, free_drainage: true, ice_lens_depth: 0, ice_lens_thickness: 0.3,
+  rho_impermeable: 830, perm_width: 100, free_drainage: true,
   years: 40, depth: 30, dz: 0.25, dt_days: 1, theta: 1,
 };
 
 const PRESETS = [
-  { name: "Warming: slab, then ponds", values: {} },
-  { name: "Dry snow zone (no melt)", values: { T_mean_C: -25, warming_C_per_yr: 0, years: 30 } },
-  { name: "Percolation zone (all refreezes)", values: { T_mean_C: -14, warming_C_per_yr: 0, years: 30 } },
-  { name: "Runoff zone with surface lakes", values: { T_mean_C: -10, T_amp_C: 14, warming_C_per_yr: 0, years: 30 } },
-  { name: "Buried ice lens: perched water", values: { T_mean_C: -12, T_amp_C: 14, warming_C_per_yr: 0.4, years: 5,
-      depth: 20, dz: 0.1, ice_lens_depth: 3, runoff_tau_days: 0, s_wi: 0.02 } },
+  {
+    // Greenland percolation zone / coastal Antarctica: melt starts, refreezes,
+    // builds ice slabs, then the surface ponds and water runs off.
+    name: "Warming: coastal Antarctica / Greenland",
+    values: {},
+  },
+  {
+    // East Antarctic plateau, e.g. Dome C: about -54 °C mean, ~35 mm w.e./yr, no melt.
+    name: "Dry snow zone: East Antarctic plateau",
+    values: { T_mean_C: -54, T_amp_C: 17, warming_C_per_yr: 0, accumulation: 35, rho_snow: 330, years: 30 },
+  },
 ];
 
 const state = { params: { ...BASE }, results: null, busy: false, ready: false };
@@ -156,7 +159,10 @@ function setParams(values) {
 
 // ------------------------------------------------------------------ worker
 const pyodideOverride = new URLSearchParams(window.location.search).get("pyodide");
-const worker = new Worker(pyodideOverride ? `worker.js?pyodide=${encodeURIComponent(pyodideOverride)}` : "worker.js");
+// "__BUILD__" is replaced by a unique build id (scripts/build_site.sh) so a browser
+// never combines a cached old worker.js with a new main.js.
+const workerUrl = `worker.js?v=__BUILD__` + (pyodideOverride ? `&pyodide=${encodeURIComponent(pyodideOverride)}` : "");
+const worker = new Worker(workerUrl);
 const statusEl = document.getElementById("status");
 const progressBar = document.getElementById("progress-bar");
 const runButton = document.getElementById("run-button");

@@ -13,5 +13,9 @@ import json, pathlib
 files = sorted(p.name for p in pathlib.Path("_site/firnmodel").glob("*.py"))
 pathlib.Path("_site/firnmodel/manifest.json").write_text(json.dumps(files))
 PY
+# unique id per build: cache-busts main.js, style.css and worker.js
+BUILD_ID="${GITHUB_SHA:-$(date +%s)}"
+BUILD_ID="${BUILD_ID:0:12}"
+sed -i "s/__BUILD__/${BUILD_ID}/g" _site/index.html _site/main.js
 touch _site/.nojekyll
 echo "Built _site/ ($(ls _site/firnmodel | wc -l) model files)"
