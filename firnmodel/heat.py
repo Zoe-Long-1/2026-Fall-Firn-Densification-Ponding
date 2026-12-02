@@ -8,9 +8,10 @@ Discretisation
 * Space: cell-centred finite volumes on a (possibly non-uniform) stack of
   layers.  T[i] is the temperature at the centre of layer i, z is positive
   downward, layer 0 is at the surface.
-* Time: theta scheme.  theta = 1 is backward Euler (default, unconditionally
-  stable, 1st order in time); theta = 0.5 is Crank-Nicolson (2nd order);
-  theta = 0 is forward Euler (explicit, conditionally stable).
+* Time: theta scheme.  theta = 0.5 is Crank-Nicolson (default: implicit,
+  unconditionally stable, 2nd order in time); theta = 0 is the explicit FTCS
+  scheme (stable only for kappa dt / dz^2 <= 1/2); theta = 1 is backward Euler
+  (1st order, never overshoots).
 * The resulting tridiagonal system is solved with the Thomas algorithm.
 
 Boundary conditions
@@ -56,7 +57,7 @@ def interface_conductance(dz, k):
 
 def heat_step(T, dz, k, rho_c, dt, T_top_old, T_top_new,
               bottom="neumann", T_bot_old=None, T_bot_new=None,
-              q_bot=0.0, theta=1.0):
+              q_bot=0.0, theta=0.5):
     """Advance layer temperatures by one time step.
 
     Parameters
@@ -69,7 +70,7 @@ def heat_step(T, dz, k, rho_c, dt, T_top_old, T_top_new,
     T_top_old, T_top_new : surface temperature at time levels n and n+1 [K]
     bottom   : "neumann" (flux q_bot into the column from below [W m^-2],
                0 = insulated) or "dirichlet" (T_bot_old / T_bot_new)
-    theta    : time weighting (1 = backward Euler, 0.5 = Crank-Nicolson)
+    theta    : time weighting (0.5 = Crank-Nicolson, 0 = FTCS, 1 = backward Euler)
 
     Returns
     -------

@@ -64,9 +64,9 @@ T(0,t) = T(L,t) = T_0,\qquad T(z,0) = T_0 + A\sin(\pi z/L).$$
 **Parameters.** $L = 10$ m, $k = 2$ W m⁻¹ K⁻¹, $\kappa = 10^{-6}$ m² s⁻¹ (ice-like), $T_0 = 260$ K, $A = 5$ K,
 run to $t_{end} = 0.5\,L^2/(\pi^2\kappa)$ ≈ 59 days, when the amplitude has decayed to $e^{-1/2}$ (about 61 % of its starting value).
 
-**Numerics under test.** Cell-centred finite volumes, θ-scheme in time (θ = 1 backward Euler, θ = ½ Crank–Nicolson),
-tridiagonal Thomas solve, Dirichlet conditions applied at the faces through half-cell conductances.
-The model itself uses θ = 1 by default.
+**Numerics under test.** Cell-centred finite volumes (on a uniform grid this is the course's central-difference
+stencil), Crank–Nicolson in time (θ = ½, the model's default), tridiagonal Thomas solve, Dirichlet conditions applied
+at the faces through half-cell conductances. Backward Euler (θ = 1), the model's alternative option, is tested too.
 """)
 
 code(r"""
@@ -85,10 +85,10 @@ def sine_case(n, nt, theta):
     exact = T0 + A * np.sin(np.pi * z / L) * np.exp(-kappa * np.pi**2 * t_end / L**2)
     return z, T, exact
 
-z, Tn, Te = sine_case(20, 200, 1.0)
+z, Tn, Te = sine_case(20, 200, 0.5)
 fig, ax = plt.subplots(1, 2, figsize=(11, 4))
 ax[0].plot(Te - 273.15, z, "k-", label="analytical")
-ax[0].plot(Tn - 273.15, z, "o", ms=4, label="numerical (20 cells, 200 steps, θ = 1)")
+ax[0].plot(Tn - 273.15, z, "o", ms=4, label="Crank–Nicolson (20 cells, 200 steps)")
 ax[0].plot(T0 + A*np.sin(np.pi*z/L) - 273.15, z, ":", color="0.5", label="initial condition")
 ax[0].invert_yaxis(); ax[0].set_xlabel("Temperature (°C)"); ax[0].set_ylabel("Depth z (m)")
 ax[0].set_title(f"Profile at t = {t_end/SEC_PER_DAY:.0f} days"); ax[0].legend()
@@ -132,9 +132,9 @@ plt.tight_layout(); plt.show()
 
 md(r"""
 **Result.** The observed orders match theory: about 2 in space, 1 for backward Euler and 2 for Crank–Nicolson in time.
-At the default model settings (Δz = 0.1 m, Δt = 1 day) both errors are far below the uncertainty of the physical
-parameterisations. The model uses backward Euler because it is unconditionally stable and, unlike Crank–Nicolson,
-does not produce oscillations (or overshoots above 0 °C) with large steps and sharp surface changes.
+At the model's settings (Δz = 0.1 m, Δt = 1.5 days) these errors are far below the uncertainty of the physical
+parameterisations. The model uses Crank–Nicolson by default: second order in both space and time, and
+unconditionally stable. Its one weakness, near sudden changes, is tested below.
 """)
 
 md(r"""
@@ -203,7 +203,7 @@ md(r"""
 """)
 
 md(r"""
-### Why the model uses backward Euler: a sudden surface warming
+### Crank–Nicolson near a sudden change: a sudden surface warming
 
 The sine mode is smooth, so Crank–Nicolson's second-order accuracy shows fully. The firn model also has sudden
 changes: the surface jumps to 0 °C when melt starts or a pond forms. This test checks that case.
@@ -281,9 +281,11 @@ md(r"""
   recovers and is more accurate than backward Euler after about the first day. So Crank–Nicolson is the better
   method only when κΔt/Δz² is small, and even then it mishandles the moment of a sudden change. The firn model's presets sit near 8, and its
   fresh-snow layers are only millimetres thick, which pushes the ratio far higher.
-* **In the firn model an overshoot above 0 °C must be clipped,** which deletes heat. That is why the model uses
-  backward Euler: slightly less accurate on smooth problems, but stable, monotone and energy-conserving on the
-  sharp changes that melt and ponding produce.
+* **How the firn model handles this.** Firn cannot be warmer than 0 °C, so wherever the solver overshoots, the excess
+  heat melts some of that layer's ice instead. Energy is conserved, and the temperature stays at or below 0 °C. In the
+  model's presets this is rare: no overshoots in the Warming percolation zone preset; 11 layer-steps in 30 years
+  (melting 0.2 kg m⁻² of ice, against about 9400 kg m⁻² refrozen) when the warming trend is tripled. Backward
+  Euler, which never overshoots, is available as an option for runs with very thin layers or long time steps.
 """)
 
 md(r"""
@@ -529,8 +531,9 @@ md(r"""
 
 ## Summary and limitations
 
-* The **heat solver** (the core PDE) converges at the theoretical rates: 2nd order in space, 1st order in time with
-  backward Euler (2nd with Crank–Nicolson), and handles the flux boundary condition exactly.
+* The **heat solver** (the core PDE) converges at the theoretical rates: 2nd order in space and, with the default
+  Crank–Nicolson scheme, 2nd order in time (1st with the backward-Euler option); it handles the flux boundary
+  condition exactly.
 * **Refreezing** conserves energy exactly; **mass** is conserved to rounding error with all processes active.
 * The **full model** reproduces the analytical Herron & Langway steady state when run as a dry site.
 * The **overburden law** and the **advection** option converge at first order, as their schemes predict.

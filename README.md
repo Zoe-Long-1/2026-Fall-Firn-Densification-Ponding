@@ -33,7 +33,7 @@ Worker), the test suite and the verification notebook.
 
 ```bash
 pip install -r requirements.txt
-python -m pytest tests                 # 19 tests
+python -m pytest tests                 # 20 tests
 python examples/run_example.py         # writes examples/example_output.png
 ```
 
@@ -55,9 +55,9 @@ All parameters, with units and defaults, are the fields of `FirnParams` in `firn
 cumulative melt      : 3.899 m w.e.
 cumulative refrozen  : 3.899 m w.e.
 cumulative drainage  : 0.000 m w.e.
-max surface pond     : 0.536 m
-max liquid in column : 0.399 m w.e.
-firn air content     : 8.23 -> 5.52 m
+max surface pond     : 0.446 m
+max liquid in column : 0.396 m w.e.
+firn air content     : 8.23 -> 5.53 m
 mass balance error   : ~1e-11 kg m^-2
 ```
 
@@ -108,10 +108,12 @@ the browser runs exactly the code in this repository.
     rho c dT/dt = d/dz ( k dT/dz )
 
 Cell-centred finite volumes on Lagrangian layers (each layer moves with its
-snow), harmonic-mean conductances between layers, θ-scheme in time (θ = 1,
-backward Euler, by default; θ = ½, Crank–Nicolson, optional), tridiagonal system
+snow), harmonic-mean conductances between layers, θ-scheme in time (θ = ½,
+Crank–Nicolson, by default; θ = 1, backward Euler, optional), tridiagonal system
 solved with the Thomas algorithm. Conductivity from Calonne et al. (2011), heat
-capacity of ice from Cuffey & Paterson (2010).
+capacity of ice from Cuffey & Paterson (2010). Firn cannot be warmer than 0 °C:
+if the solver overshoots (Crank–Nicolson can, next to sudden changes and very
+thin layers), the excess heat melts ice in that layer, so energy is conserved.
 
 * Top boundary: Dirichlet, the surface temperature, capped at 0 °C (held at 0 °C under a pond).
 * Bottom boundary: Neumann, a prescribed heat flux `geothermal_flux` (default 0, insulated).

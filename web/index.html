@@ -78,7 +78,7 @@
         <p>A one-dimensional column of firn (compacting snow on an ice sheet) is forced by a seasonal air
           temperature. The model solves the <strong>heat equation</strong></p>
         <p class="equation">&rho; c &part;T/&part;t = &part;/&part;z ( k(&rho;) &part;T/&part;z )</p>
-        <p>with an implicit finite-volume method (backward Euler by default, Crank&ndash;Nicolson optional) on
+        <p>with the implicit Crank&ndash;Nicolson method (backward Euler optional) and finite volumes on
           layers that move down as new snow is buried, solved with the Thomas tridiagonal algorithm. The surface
           temperature is the air temperature capped at 0&nbsp;&deg;C (or 0&nbsp;&deg;C while a pond exists); the
           base has a prescribed heat flux (zero by default). Coupled to the heat equation:</p>

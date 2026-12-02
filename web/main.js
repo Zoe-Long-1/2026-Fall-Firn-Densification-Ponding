@@ -57,7 +57,7 @@ const CONTROL_GROUPS = [
       { key: "dz", label: "Layer thickness", unit: "m", min: 0.1, max: 1.0, step: 0.05, decimals: 2 },
       { key: "dt_days", label: "Time step", unit: "days", min: 0.25, max: 5, step: 0.25, decimals: 2 },
       { key: "theta", label: "Time stepping", type: "select", parse: NUM,
-        options: [["1", "Backward Euler (θ = 1)"], ["0.5", "Crank–Nicolson (θ = 0.5)"]] },
+        options: [["0.5", "Crank–Nicolson (θ = 0.5)"], ["1", "Backward Euler (θ = 1)"]] },
     ],
   },
 ];
@@ -69,7 +69,7 @@ const BASE = {
   densification: "herron_langway",
   ddf: 5, percolation: "advection", percolation_speed: 1.0, runoff_tau_days: 10, s_wi: 0.05,
   rho_impermeable: 830, perm_width: 100, free_drainage: true,
-  years: 30, depth: 30, dz: 0.10, dt_days: 1.5, theta: 1,
+  years: 30, depth: 30, dz: 0.10, dt_days: 1.5, theta: 0.5,
 };
 
 const PRESETS = [
@@ -81,7 +81,7 @@ const PRESETS = [
   },
   {
     // East Antarctic plateau, e.g. Dome C: about -54 °C mean, ~35 mm w.e./yr, no melt.
-    name: "Dry snow zone: East Antarctic plateau",
+    name: "Dry snow zone",
     values: { hemisphere: "south", T_mean_C: -54, T_amp_C: 17, warming_C_per_yr: 0, accumulation: 35,
               rho_snow: 330, percolation: "bucket", runoff_tau_days: 20, dz: 0.25, dt_days: 1, years: 30 },
   },

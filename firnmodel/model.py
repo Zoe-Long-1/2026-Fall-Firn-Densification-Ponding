@@ -35,7 +35,7 @@ class FirnParams:
     dz: float = 0.1                  # initial / target layer thickness [m]
     dt_days: float = 1.0             # time step [days]
     years: float = 5.0               # simulation length [years]
-    theta: float = 1.0               # heat solver time weighting (1 = backward Euler)
+    theta: float = 0.5               # heat solver time weighting (0.5 = Crank-Nicolson, 1 = backward Euler)
     # --- climate forcing ---
     T_mean_C: float = -15.0          # mean annual surface temperature [degC]
     T_amp_C: float = 18.0            # seasonal amplitude [degC]
@@ -88,7 +88,8 @@ class FirnColumn:
         self.t = 0.0                     # [s]
         self.Ts = self.surface_temperature(0.0)
         self.totals = dict(accumulation=0.0, melt=0.0, refrozen=0.0,
-                           pond_frozen=0.0, runoff=0.0, drainage=0.0)
+                           pond_frozen=0.0, runoff=0.0, drainage=0.0,
+                           internal_melt=0.0)
         self.mass0 = self.total_mass()
 
     # ------------------------------------------------------------------ helpers
@@ -144,11 +145,21 @@ class FirnColumn:
         top_old = min(Ts_old, T_MELT)
         top_new = T_MELT if self.pond > 0.0 else min(Ts_new, T_MELT)
         k = conductivity_calonne(self.rho)
-        rho_c = self.rho * heat_capacity_ice(self.T)
-        self.T = heat_step(self.T, self.dz, k, rho_c, dt, top_old, top_new,
+        c = heat_capacity_ice(self.T)
+        self.T = heat_step(self.T, self.dz, k, self.rho * c, dt, top_old, top_new,
                            bottom="neumann", q_bot=self.p.geothermal_flux,
                            theta=self.p.theta)
-        np.minimum(self.T, T_MELT, out=self.T)
+        # Firn cannot be warmer than 0 degC: heat that would raise a layer above
+        # melting melts some of its ice instead (energy conserved). Crank-Nicolson
+        # can overshoot next to sharp changes; backward Euler never does.
+        over = self.T > T_MELT
+        if over.any():
+            m = self.rho * self.dz
+            melt = np.where(over, np.minimum(m * c * (self.T - T_MELT) / L_FUSION, 0.999 * m), 0.0)
+            self.rho -= melt / self.dz
+            self.lw += melt
+            self.T[over] = T_MELT
+            self.totals["internal_melt"] += float(melt.sum())
 
     def _melt(self, dt, Ts):
         """Degree-day melt.  Returns water released at the surface [kg m^-2]."""
@@ -305,8 +316,10 @@ class FirnColumn:
             rec["liquid_water_mwe"].append(self.lw.sum() / RHO_WATER)
             rec["firn_air_m"].append(float((porosity(self.rho) * self.dz).sum()))
             rec["cum_melt_mwe"].append(tt["melt"] / RHO_WATER)
+            # net refreezing: ice melted inside the firn by a heat-solver
+            # overshoot and later refrozen is not counted as refreezing
             rec["cum_refrozen_mwe"].append(
-                (tt["refrozen"] + tt["pond_frozen"]) / RHO_WATER)
+                (tt["refrozen"] + tt["pond_frozen"] - tt["internal_melt"]) / RHO_WATER)
             rec["cum_runoff_mwe"].append(tt["runoff"] / RHO_WATER)
             rec["cum_drainage_mwe"].append(tt["drainage"] / RHO_WATER)
 
