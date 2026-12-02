@@ -62,28 +62,28 @@ const CONTROL_GROUPS = [
   },
 ];
 
-// Defaults = the warming scenario. Every preset sets all of these.
+// Defaults = the warming percolation zone scenario. Every preset sets all of these.
 const BASE = {
   hemisphere: "north",
-  T_mean_C: -16, T_amp_C: 15, warming_C_per_yr: 0.1, accumulation: 400, rho_snow: 350, geothermal_flux: 0,
+  T_mean_C: -15, T_amp_C: 15, warming_C_per_yr: 0.05, accumulation: 400, rho_snow: 350, geothermal_flux: 0,
   densification: "herron_langway",
-  ddf: 5, percolation: "bucket", percolation_speed: 1.0, runoff_tau_days: 20, s_wi: 0.05,
+  ddf: 5, percolation: "advection", percolation_speed: 1.0, runoff_tau_days: 10, s_wi: 0.05,
   rho_impermeable: 830, perm_width: 100, free_drainage: true,
-  years: 40, depth: 30, dz: 0.25, dt_days: 1, theta: 1,
+  years: 30, depth: 30, dz: 0.10, dt_days: 1.5, theta: 1,
 };
 
 const PRESETS = [
   {
-    // Greenland percolation zone / coastal Antarctica: melt starts, refreezes,
-    // builds ice slabs, then the surface ponds and water runs off.
-    name: "Warming: coastal Antarctica / Greenland",
+    // Percolation zone under steady warming: melt grows, mostly refreezes in the
+    // firn, firn air is used up and an ice slab starts to form.
+    name: "Warming percolation zone",
     values: {},
   },
   {
     // East Antarctic plateau, e.g. Dome C: about -54 °C mean, ~35 mm w.e./yr, no melt.
     name: "Dry snow zone: East Antarctic plateau",
     values: { hemisphere: "south", T_mean_C: -54, T_amp_C: 17, warming_C_per_yr: 0, accumulation: 35,
-              rho_snow: 330, years: 30 },
+              rho_snow: 330, percolation: "bucket", runoff_tau_days: 20, dz: 0.25, dt_days: 1, years: 30 },
   },
 ];
 

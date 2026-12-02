@@ -67,11 +67,13 @@ pond forms each summer.
 
 ## Running the web app
 
-The app has two scenario buttons: a warming scenario typical of the Greenland
-percolation zone or coastal Antarctica (mean −16 °C, 400 mm w.e./yr, +0.1 °C/yr
-for 40 years: meltwater refreezes, ice slabs form, then surface ponds and
-runoff), and a dry-snow-zone scenario for the East Antarctic plateau (Dome C:
-mean −54 °C, 35 mm w.e./yr, no melt). It has slider controls for every model parameter, summary tiles, depth profiles of
+The app has two scenario buttons: a warming percolation zone (mean −15 °C,
+seasonal amplitude 15 °C, 400 mm w.e./yr, +0.05 °C/yr for 30 years, finite-speed
+percolation at 1 m/day, 10-day runoff time scale, 0.1 m layers, 1.5-day time step:
+melt grows from almost nothing to about 200 mm w.e./yr, about 90% of it refreezes,
+firn air content drops and an ice slab starts to form), and a dry-snow-zone
+scenario for the East Antarctic plateau (Dome C: mean −54 °C, 35 mm w.e./yr, no
+melt). It has slider controls for every model parameter, summary tiles, depth profiles of
 temperature, density and liquid water with a time slider, time series of
 ponded and stored water and of firn air content, an annual water budget, the
 climate forcing, and a description of the model.
