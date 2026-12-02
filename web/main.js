@@ -17,6 +17,9 @@ const CONTROL_GROUPS = [
       { key: "warming_C_per_yr", label: "Warming trend", unit: "°C/yr", min: 0, max: 0.5, step: 0.01, decimals: 2 },
       { key: "accumulation", label: "Snow accumulation", unit: "mm w.e./yr", min: 20, max: 1000, step: 5, decimals: 0 },
       { key: "rho_snow", label: "Fresh snow density", unit: "kg/m³", min: 200, max: 500, step: 10, decimals: 0 },
+      { key: "hemisphere", label: "Hemisphere", type: "select", parse: STR, uiOnly: true,
+        options: [["north", "Northern (coldest in January)"], ["south", "Southern (coldest in July)"]],
+        hint: "Sets the month names on the time slider only; the physics is the same" },
       { key: "geothermal_flux", label: "Basal heat flux", unit: "W/m²", min: 0, max: 0.2, step: 0.01, decimals: 2,
         hint: "Heat entering the base of the column (geothermal ≈ 0.05)" },
     ],
@@ -61,6 +64,7 @@ const CONTROL_GROUPS = [
 
 // Defaults = the warming scenario. Every preset sets all of these.
 const BASE = {
+  hemisphere: "north",
   T_mean_C: -16, T_amp_C: 15, warming_C_per_yr: 0.1, accumulation: 400, rho_snow: 350, geothermal_flux: 0,
   densification: "herron_langway",
   ddf: 5, percolation: "bucket", percolation_speed: 1.0, runoff_tau_days: 20, s_wi: 0.05,
@@ -78,7 +82,8 @@ const PRESETS = [
   {
     // East Antarctic plateau, e.g. Dome C: about -54 °C mean, ~35 mm w.e./yr, no melt.
     name: "Dry snow zone: East Antarctic plateau",
-    values: { T_mean_C: -54, T_amp_C: 17, warming_C_per_yr: 0, accumulation: 35, rho_snow: 330, years: 30 },
+    values: { hemisphere: "south", T_mean_C: -54, T_amp_C: 17, warming_C_per_yr: 0, accumulation: 35,
+              rho_snow: 330, years: 30 },
   },
 ];
 
@@ -108,7 +113,10 @@ function buildControls() {
           opt.textContent = text;
           input.appendChild(opt);
         }
-        input.addEventListener("change", () => { state.params[c.key] = c.parse(input.value); });
+        input.addEventListener("change", () => {
+          state.params[c.key] = c.parse(input.value);
+          if (c.uiOnly && state.results) renderAll();   // no need to rerun the model
+        });
       } else {
         const out = document.createElement("output");
         out.id = `out-${c.key}`;
@@ -206,7 +214,10 @@ function runSimulation() {
   runButton.classList.add("busy");
   runButton.textContent = "Running…";
   progressBar.style.width = "0%";
-  worker.postMessage({ type: "run", params: { ...state.params } });
+  const params = { ...state.params };
+  for (const group of CONTROL_GROUPS)
+    for (const c of group.controls) if (c.uiOnly) delete params[c.key];
+  worker.postMessage({ type: "run", params });
 }
 
 runButton.addEventListener("click", runSimulation);
@@ -231,7 +242,9 @@ function stepProfile(zEdges, values) {
 function timeLabel(tYears) {
   const year = Math.floor(tYears + 1e-9);
   const day = (tYears - year) * 365;
-  const month = MONTHS[Math.min(11, Math.floor(day / (365 / 12)))];
+  // model time 0 is the coldest point of the year: January in the north, July in the south
+  const offset = state.params.hemisphere === "south" ? 6 : 0;
+  const month = MONTHS[(Math.min(11, Math.floor(day / (365 / 12))) + offset) % 12];
   return `Year ${year + 1}, ${month} (t = ${tYears.toFixed(2)} yr)`;
 }
 
