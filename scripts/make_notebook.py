@@ -203,6 +203,90 @@ md(r"""
 """)
 
 md(r"""
+### Why the model uses backward Euler: a sudden surface warming
+
+The sine mode is smooth, so Crank–Nicolson's second-order accuracy shows fully. The firn model also has sudden
+changes: the surface jumps to 0 °C when melt starts or a pond forms. This test checks that case.
+
+**Problem.** Firn at a uniform −10 °C; at t = 0 the surface is suddenly held at 0 °C. For a deep column
+(semi-infinite while the heat has penetrated only a couple of metres) the analytical solution is
+
+$$T(z,t) = T_s + (T_0 - T_s)\,\mathrm{erf}\!\left(\frac{z}{2\sqrt{\kappa t}}\right).$$
+
+**Parameters.** 10 m column of 0.1 m cells, κ = 10⁻⁶ m² s⁻¹, insulated base (far from the heat front over 10 days).
+The key number is κΔt/Δz²: with Δt = 1 day it is 8.6, similar to the firn model's presets
+(0.1 m layers, 1.5-day steps, firn diffusivity ≈ 6 × 10⁻⁷ m² s⁻¹ gives about 8). With Δt = 6 hours it is 2.2.
+""")
+
+code(r"""
+from math import erf
+Lw, nw, kap_w, Tc, Tw = 10.0, 100, 1.0e-6, 263.15, 273.15
+dz_w = np.full(nw, Lw / nw); z_w = np.cumsum(dz_w) - 0.5 * dz_w
+k_w = np.full(nw, 2.0); rc_w = k_w / kap_w
+erf_v = np.vectorize(erf)
+step_exact = lambda t: Tw + (Tc - Tw) * erf_v(z_w / (2 * np.sqrt(kap_w * t)))
+
+def step_run(theta, dt_days, days=10):
+    T = np.full(nw, Tc); dt = dt_days * SEC_PER_DAY
+    hist = {"t": [], "T": [], "err": [], "Tmax": []}
+    for s in range(1, int(round(days / dt_days)) + 1):
+        T = heat_step(T, dz_w, k_w, rc_w, dt, Tw, Tw, bottom="neumann", theta=theta)
+        t = s * dt
+        hist["t"].append(t / SEC_PER_DAY); hist["T"].append(T.copy())
+        hist["err"].append(rms(T[z_w < 2], step_exact(t)[z_w < 2])); hist["Tmax"].append(T.max() - 273.15)
+    return hist
+
+runs = {(th, dt): step_run(th, dt) for th in (1.0, 0.5) for dt in (1.0, 0.25)}
+names = {1.0: "backward Euler", 0.5: "Crank–Nicolson"}
+colors = {1.0: "C0", 0.5: "C3"}
+
+fig, ax = plt.subplots(1, 3, figsize=(15, 4.3))
+for a, day in zip(ax[:2], (1, 3)):
+    zf = np.linspace(0.001, 1.5, 300)
+    a.plot(Tw + (Tc - Tw) * erf_v(zf / (2 * np.sqrt(kap_w * day * SEC_PER_DAY))) - 273.15, zf, "k-", lw=2, label="analytical")
+    for th in (1.0, 0.5):
+        h = runs[(th, 1.0)]
+        a.plot(h["T"][day - 1] - 273.15, z_w, "o-", color=colors[th], ms=3, lw=1, label=f"{names[th]}, Δt = 1 day")
+    a.axvline(0, color="0.5", ls=":", lw=1)
+    a.axvspan(0, 6, color="C3", alpha=0.07, lw=0)
+    a.text(0.3, 1.45, "warmer than the\n0 °C surface:\nimpossible", fontsize=8, color="C3", va="bottom")
+    a.set_xlim(-10.5, 6); a.set_ylim(1.5, 0); a.set_xlabel("Temperature (°C)"); a.set_ylabel("Depth (m)"); a.set_title(f"Day {day}")
+ax[0].legend(fontsize=8, loc="lower left")
+for th in (1.0, 0.5):
+    for dt, ls in ((1.0, "-"), (0.25, "--")):
+        h = runs[(th, dt)]
+        ax[2].plot(h["t"], h["err"], ls, color=colors[th], label=f"{names[th]}, Δt = {'1 day' if dt == 1.0 else '6 h'}")
+ax[2].set_yscale("log"); ax[2].set_xlabel("Time (days)"); ax[2].set_ylabel("RMS error, top 2 m (K)")
+ax[2].set_title("Error vs time"); ax[2].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+
+print(f"{'scheme':16} {'Δt':>6} {'κΔt/Δz²':>8} {'warmest layer, any step':>24} {'RMS error day 1':>16} {'RMS error day 10':>17}")
+for (th, dt), h in runs.items():
+    r = kap_w * dt * SEC_PER_DAY / dz_w[0] ** 2
+    i1 = int(round(1 / dt)) - 1
+    print(f"{names[th]:16} {('1 day' if dt == 1.0 else '6 h'):>6} {r:8.1f} {max(h['Tmax']):+21.2f} °C {h['err'][i1]:14.4f} K {h['err'][-1]:15.4f} K")
+""")
+
+md(r"""
+**Result.**
+
+* **With Δt = 1 day (κΔt/Δz² = 8.6), Crank–Nicolson oscillates.** On day 1 its top layer overshoots to +5.3 °C,
+  which is impossible: the firn can never be warmer than the 0 °C surface that is heating it. Its error is about
+  3× larger than backward Euler's for the whole 10 days, and the overshoot recurs on later days (+3.5 °C on day 3).
+  The sudden jump contains sharp, small-scale temperature patterns. Crank–Nicolson does not damp these: it flips
+  their sign every step. Backward Euler damps them as real diffusion does.
+* **Backward Euler never goes above 0 °C at any step size.** It satisfies a discrete maximum principle: it cannot
+  create a temperature outside the range set by the initial and boundary values.
+* **With Δt = 6 hours (κΔt/Δz² = 2.2), Crank–Nicolson still overshoots** (to +1.3 °C in its first steps), then
+  recovers and is more accurate than backward Euler after about the first day. So Crank–Nicolson is the better
+  method only when κΔt/Δz² is small, and even then it mishandles the moment of a sudden change. The firn model's presets sit near 8, and its
+  fresh-snow layers are only millimetres thick, which pushes the ratio far higher.
+* **In the firn model an overshoot above 0 °C must be clipped,** which deletes heat. That is why the model uses
+  backward Euler: slightly less accurate on smooth problems, but stable, monotone and energy-conserving on the
+  sharp changes that melt and ponding produce.
+""")
+
+md(r"""
 ## 2. Heat equation: basal heat flux (Neumann boundary)
 
 **Problem.** Same equation, fixed surface temperature $T_s$, prescribed heat flux $q$ entering the base
