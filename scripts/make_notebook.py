@@ -62,7 +62,7 @@ T(0,t) = T(L,t) = T_0,\qquad T(z,0) = T_0 + A\sin(\pi z/L).$$
 **Analytical solution.** $T(z,t) = T_0 + A \sin(\pi z/L)\, e^{-\kappa\pi^2 t/L^2}$.
 
 **Parameters.** $L = 10$ m, $k = 2$ W m⁻¹ K⁻¹, $\kappa = 10^{-6}$ m² s⁻¹ (ice-like), $T_0 = 260$ K, $A = 5$ K,
-run to $t_{end} = 0.5\,L^2/(\pi^2\kappa)$ ≈ 160 days, when the amplitude has decayed to $e^{-1/2}$.
+run to $t_{end} = 0.5\,L^2/(\pi^2\kappa)$ ≈ 59 days, when the amplitude has decayed to $e^{-1/2}$ (about 61 % of its starting value).
 
 **Numerics under test.** Cell-centred finite volumes, θ-scheme in time (θ = 1 backward Euler, θ = ½ Crank–Nicolson),
 tridiagonal Thomas solve, Dirichlet conditions applied at the faces through half-cell conductances.
@@ -135,6 +135,71 @@ md(r"""
 At the default model settings (Δz = 0.1 m, Δt = 1 day) both errors are far below the uncertainty of the physical
 parameterisations. The model uses backward Euler because it is unconditionally stable and, unlike Crank–Nicolson,
 does not produce oscillations (or overshoots above 0 °C) with large steps and sharp surface changes.
+""")
+
+md(r"""
+### Error as the run goes on
+
+The refinement study measures the error at one time. Here the same test runs for 5 years (1825 days, about
+15.6 e-folding times of the mode, $\tau = L^2/(\pi^2\kappa)$ ≈ 117 days), recording the RMS error after every
+step (40 cells).
+The right panel divides by the RMS of the exact solution, $A e^{-t/\tau}/\sqrt{2}$, to give a relative error.
+""")
+
+code(r"""
+tau = L**2 / (np.pi**2 * kappa)            # e-folding time of the mode [s]
+t_run = 5 * 365 * SEC_PER_DAY              # 5 years
+
+def sine_history(n, dt_days, theta, t_total):
+    dz = np.full(n, L / n); z = np.cumsum(dz) - 0.5 * dz
+    k = np.full(n, kcond); rho_c = k / kappa
+    T = T0 + A * np.sin(np.pi * z / L)
+    dt = dt_days * SEC_PER_DAY
+    t, err, rel = [], [], []
+    for s in range(1, int(round(t_total / dt)) + 1):
+        T = heat_step(T, dz, k, rho_c, dt, T0, T0, bottom="dirichlet", T_bot_old=T0, T_bot_new=T0, theta=theta)
+        amp = A * np.exp(-s * dt / tau)
+        e = rms(T, T0 + amp * np.sin(np.pi * z / L))
+        t.append(s * dt / SEC_PER_DAY); err.append(e); rel.append(100 * e / (amp / np.sqrt(2)))
+    return np.array(t), np.array(err), np.array(rel)
+
+runs = [(1.0, 4.0, "C0-", "backward Euler, Δt = 4 days"), (1.0, 1.0, "C0--", "backward Euler, Δt = 1 day"),
+        (0.5, 4.0, "C3-", "Crank–Nicolson, Δt = 4 days"), (0.5, 1.0, "C3--", "Crank–Nicolson, Δt = 1 day")]
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+print(f"{'run':30} {'peak error (K)':>15} {'at t (days)':>12} {'rel. error at 1 yr':>19} {'rel. error at 5 yr':>19}")
+for theta, dtd, style, lab in runs:
+    t, e, r = sine_history(40, dtd, theta, t_run)
+    ax[0].plot(t / 365, e, style, label=lab); ax[1].plot(t / 365, r, style, label=lab)
+    r1 = np.interp(365, t, r)
+    print(f"{lab:30} {e.max():15.2e} {t[e.argmax()]:12.0f} {r1:17.3f} % {r[-1]:17.3f} %")
+for a, ypos, va in ((ax[0], 0.03, "bottom"), (ax[1], 0.97, "top")):
+    a.axvline(tau / SEC_PER_DAY / 365, color="0.5", ls=":", lw=1)
+    a.text(tau / SEC_PER_DAY / 365, ypos, " t = τ", transform=a.get_xaxis_transform(), va=va, fontsize=8, color="0.4")
+    a.set_xlabel("Time (years)")
+ax[0].set_yscale("log"); ax[0].set_ylabel("RMS error (K)"); ax[0].set_title("Absolute error")
+ax[1].set_ylabel("RMS error / RMS of exact solution (%)"); ax[1].set_title("Relative error")
+ax[0].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+""")
+
+md(r"""
+**Result.**
+
+* **Absolute error peaks at about one e-folding time** (t ≈ τ ≈ 117 days), then falls by about five orders of
+  magnitude over 5 years, to 10⁻⁷–10⁻⁹ K. Each step adds a small error that grows roughly in proportion to elapsed
+  time, while diffusion damps the solution and its error together by $e^{-t/\tau}$. The product
+  $t\,e^{-t/\tau}$ peaks at $t = \tau$, and on the log axis the later decay is a straight line.
+* **Relative error keeps growing.** Backward Euler multiplies the mode by $1/(1+\Delta t/\tau)$ each step instead of
+  $e^{-\Delta t/\tau}$, so the numerical solution decays slightly too slowly, and the mismatch compounds over
+  steps. After 5 years it reaches 31% with Δt = 4 days and 7.7% with Δt = 1 day: a 4.0× ratio for a 4× smaller
+  step, exactly first order.
+* **Absolute vs relative.** At 5 years the backward-Euler error is 31% of the solution but only 2 × 10⁻⁷ K, because
+  the solution itself has decayed to almost nothing. Absolute error alone would hide this; relative error alone
+  would exaggerate its practical importance.
+* **Crank–Nicolson stays below 1% for the whole 5 years,** and its two curves nearly coincide. Its time error is
+  so small that what remains is mostly the spatial error of the 40-cell grid, which a smaller Δt cannot remove.
+* **In the firn model** the seasonal forcing keeps the temperature from decaying to zero, so the relative error does
+  not grow like this: diffusion damps old errors while each new step adds a similar small one.
 """)
 
 md(r"""
