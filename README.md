@@ -55,7 +55,7 @@ All parameters, with units and defaults, are the fields of `FirnParams` in `firn
 cumulative melt      : 3.899 m w.e.
 cumulative refrozen  : 3.899 m w.e.
 cumulative drainage  : 0.000 m w.e.
-max surface pond     : 0.446 m
+max surface pond     : 0.445 m
 max liquid in column : 0.396 m w.e.
 firn air content     : 8.23 -> 5.53 m
 mass balance error   : ~1e-11 kg m^-2
@@ -111,7 +111,9 @@ Cell-centred finite volumes on Lagrangian layers (each layer moves with its
 snow), harmonic-mean conductances between layers, θ-scheme in time (θ = ½,
 Crank–Nicolson, by default; θ = 1, backward Euler, optional), tridiagonal system
 solved with the Thomas algorithm. Conductivity from Calonne et al. (2011), heat
-capacity of ice from Cuffey & Paterson (2010). Firn cannot be warmer than 0 °C:
+capacity of ice from Cuffey & Paterson (2010). Refreezing is energy-conserving: the
+latent heat released warms both the firn and the newly frozen ice, using the
+heat capacity integrated exactly over temperature. Firn cannot be warmer than 0 °C:
 if the solver overshoots (Crank–Nicolson can, next to sudden changes and very
 thin layers), the excess heat melts ice in that layer, so energy is conserved.
 
@@ -163,10 +165,12 @@ and merging.
 | Heat equation, sudden surface warming (erf solution) | Crank–Nicolson overshoots above 0 °C at large κΔt/Δz²; backward Euler never does |
 | Heat equation, basal heat flux steady state T = T_s + qz/k | exact to rounding error |
 | Heat equation, seasonal surface forcing (damped, delayed wave) | 2nd order in space; 1st (BE) / 2nd (CN) order in time |
-| Latent heat of refreezing | exact |
+| Latent heat of refreezing (temperature-dependent heat capacity; water arriving at once or in portions) | exact |
 | Full model, dry site vs Herron & Langway steady profile | RMS 0.05 kg m⁻³ at Δz = 0.1 m, decreasing with Δz until the time-step error dominates |
 | Overburden law, single layer | 1st order in time step |
 | Advection wetting-front speed | 1st order in Δz (down to 6 mm) |
+| Advection pulse translation | speed exact; spreading exactly matches upwind theory, (1 − C)·v·Δz per unit time |
+| Wetting front into cold firn (percolation + refreezing) | exact density and 0 °C behind the front; front within 1% for Δz ≤ 0.1 m |
 | Mass conservation, all processes on | ~10⁻¹⁰ kg m⁻² |
 | Full coupled model, self-convergence (Warming percolation zone preset) | refreezing within ~1% of the finest runs; converges slowly (order ~0.5 in Δt) with a mild dependence on layer thickness |
 

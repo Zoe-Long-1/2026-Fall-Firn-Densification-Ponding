@@ -129,3 +129,20 @@ def conductivity_calonne(rho):
 def heat_capacity_ice(T):
     """Specific heat capacity of ice, Cuffey & Paterson (2010) [J kg^-1 K^-1]."""
     return 152.5 + 7.122 * T
+
+
+# c(T) = C_A + C_B * T is linear, so the heat needed to warm ice to the melting
+# point has a closed form and can be inverted exactly.
+C_A, C_B = 152.5, 7.122
+T_M = 273.15
+
+
+def cold_enthalpy(T):
+    """Heat needed to warm 1 kg of ice from T to 0 degC [J kg^-1]: the integral of c(T') from T to T_melt."""
+    return C_A * (T_M - T) + 0.5 * C_B * (T_M ** 2 - T ** 2)
+
+
+def temperature_from_cold_enthalpy(H):
+    """Inverse of cold_enthalpy: the ice temperature [K] whose cold enthalpy is H >= 0."""
+    disc = (C_A + C_B * T_M) ** 2 - 2.0 * C_B * H
+    return (-C_A + np.sqrt(disc)) / C_B

@@ -19,7 +19,7 @@ against analytical solutions. No separate solver is written here.
 | 3 | Latent heat of refreezing | energy balance | `hydrology.route_water` |
 | 4 | Full model: dry densification + accumulation + layers | Herron & Langway steady-state profile | `model.FirnColumn` |
 | 5 | Overburden densification law | closed-form ODE solution | `densification.densify_overburden` |
-| 6 | Meltwater advection option (hyperbolic PDE) | kinematic wetting-front speed | `hydrology.route_water` (advection) |
+| 6 | Meltwater advection (hyperbolic PDE): front speed, pulse translation, front into cold firn | kinematic front speed; exact translation and upwind spreading; front speed with refreezing | `hydrology.route_water` (advection) |
 | 7 | Mass conservation with melt and ponding | exact budget | `model.FirnColumn` |
 | 8 | Heat equation with seasonal surface forcing | damped, delayed temperature wave | `heat.heat_step` |
 | 9 | Full coupled model (no analytical solution) | self-convergence under refinement | `model.FirnColumn` |
@@ -396,38 +396,56 @@ flux discretisation, so this checks that the boundary flux enters with the right
 md(r"""
 ## 3. Latent heat of refreezing
 
-**Problem.** A single cold firn layer (mass $M$ per unit area, temperature $T_0$) receives meltwater $W$ that is
-less than its cold content. All of it must refreeze, and energy conservation gives the exact final state
+**Problem.** A single cold firn layer (mass $M$ per unit area, temperature $T_0$) receives meltwater $W$ at 0 °C.
+The heat capacity of ice depends on temperature, $c(T) = 152.5 + 7.122\,T$ J kg⁻¹ K⁻¹ (Cuffey & Paterson, 2010), so
+the heat needed to warm 1 kg of ice to 0 °C is $H(T) = \int_T^{T_m} c(T')\,dT'$. Energy conservation (the latent heat
+released warms both the firn and the newly frozen ice) gives the exact final state:
 
-$$T_1 = T_0 + \frac{L_f W}{c(T_0) M},\qquad \rho_1 = \rho_0 + \frac{W}{\Delta z}.$$
+$$M\,H(T_0) - L_f W = (M + W)\,H(T_1), \qquad \rho_1 = \rho_0 + \frac{W}{\Delta z},$$
 
-If instead the water exceeds the cold content, the layer must end at exactly 0 °C with the remainder liquid.
+as long as $W$ is less than the cold content $M\,H(T_0)/L_f$. If the water exceeds the cold content, exactly
+$M\,H(T_0)/L_f$ refreezes and the layer ends at 0 °C with the rest liquid.
+
+The reference values below are computed independently of the model: $H$ by numerical integration and $T_1$ by
+root-finding. The model is also fed the same water in 50 small portions, as happens over the sub-steps of the
+finite-speed percolation scheme; the result must not depend on how the water arrives.
 """)
 
 code(r"""
-from firnmodel.hydrology import route_water
-from firnmodel.heat import heat_capacity_ice
+from scipy.integrate import quad
+from scipy.optimize import brentq
+from firnmodel.hydrology import route_water, refreeze
 
-rows = []
+c_ice = lambda T: 152.5 + 7.122 * T
+H_ref = lambda T: quad(c_ice, T, T_MELT)[0]                    # J/kg to warm ice from T to 0 °C
+T0r, rho0r, dzr = 253.15, 500.0, 0.5
+M = rho0r * dzr
+cold = M * H_ref(T0r) / L_FUSION
+print(f"cold content M H(T0) / L = {cold:.4f} kg m-2\n")
+print(f"{'water W':>8} {'T exact':>9} {'T model':>9} {'T model, 50 portions':>21} {'rho exact':>10} {'rho model':>10}")
+print(f"{'kg m-2':>8} {'°C':>9} {'°C':>9} {'°C':>21} {'kg m-3':>10} {'kg m-3':>10}")
 for W in [1.0, 5.0, 10.0, 40.0]:
-    T = np.array([253.15]); rho = np.array([500.0]); dz = np.array([0.5]); lw = np.zeros(1)
-    M = rho[0] * dz[0]; c = heat_capacity_ice(253.15)
-    cold = c * M * (T_MELT - 253.15) / L_FUSION
-    out = route_water(T, rho, dz, lw, W, SEC_PER_DAY, 0.0, s_wi=0.02, free_drainage=False)
+    T = np.array([T0r]); rho = np.array([rho0r]); dz = np.array([dzr]); lw = np.zeros(1)
+    route_water(T, rho, dz, lw, W, SEC_PER_DAY, 0.0, s_wi=0.02, free_drainage=False)
+    Tp = np.array([T0r]); rhop = np.array([rho0r]); lwp = np.zeros(1)
+    for _ in range(50):
+        lwp += W / 50; refreeze(Tp, rhop, dz, lwp)
     if W <= cold:
-        T_ex, rho_ex = 253.15 + L_FUSION * W / (c * M), 500.0 + W / 0.5
+        target = (M * H_ref(T0r) - L_FUSION * W) / (M + W)
+        T_ex = brentq(lambda T: H_ref(T) - target, 200.0, T_MELT); rho_ex = rho0r + W / dzr
     else:
-        T_ex, rho_ex = T_MELT, 500.0 + cold / 0.5
-    rows.append((W, cold, T[0]-273.15, T_ex-273.15, rho[0], rho_ex))
-print(f"{'water W':>8} {'cold content':>12} {'T model':>9} {'T exact':>9} {'rho model':>10} {'rho exact':>10}")
-print(f"{'kg m-2':>8} {'kg m-2':>12} {'°C':>9} {'°C':>9} {'kg m-3':>10} {'kg m-3':>10}")
-for r in rows:
-    print(f"{r[0]:8.1f} {r[1]:12.2f} {r[2]:9.4f} {r[3]:9.4f} {r[4]:10.3f} {r[5]:10.3f}")
+        T_ex, rho_ex = T_MELT, rho0r + cold / dzr
+    print(f"{W:8.1f} {T_ex-273.15:9.5f} {T[0]-273.15:9.5f} {Tp[0]-273.15:21.5f} {rho_ex:10.4f} {rho[0]:10.4f}")
 """)
 
 md(r"""
-**Result.** Exact agreement, including the switch to "layer reaches 0 °C, the rest stays liquid" once the water
-exceeds the cold content (here about 30 kg m⁻²). This is an algebraic update, so there is no discretisation error.
+**Result.** Exact agreement (to the printed precision), whether the water arrives at once or in 50 portions, including
+the switch to "layer reaches 0 °C, the rest stays liquid" once the water exceeds the cold content (about 30 kg m⁻²).
+
+*Note on model development:* an earlier version used the heat capacity at the layer's starting temperature and ignored
+the warming of newly frozen ice. It refroze 1.7% too little when water arrived at once and up to about 3% too much when
+it arrived over many sub-steps. The front-into-cold-firn test in section 6 exposed this, and refreezing is now
+energy-conserving.
 """)
 
 md(r"""
@@ -589,6 +607,120 @@ for s in (0.0, 0.02):
 md(r"""
 **Result.** The front moves at the analytical speed, and the position error is first order in Δz down to 6 mm layers, as
 expected for upwind (one level dips to 0.74 with retention, then the order returns to 1.0–1.1). Upwind's numerical diffusion smears the front over a few layers; that does not move its midpoint.
+""")
+
+md(r"""
+### 6b. Pulse translation: speed and numerical diffusion of the upwind scheme
+
+**Problem.** A Gaussian slug of mobile water (no retention, firn at 0 °C so nothing refreezes, no further input).
+The PDE $\partial\theta/\partial t + v\,\partial\theta/\partial z = 0$ moves it down at speed v without changing shape.
+
+**What theory predicts for the scheme.** First-order upwind,
+$\theta_i^{n+1} = \theta_i^n - C(\theta_i^n - \theta_{i-1}^n)$ with $C = v\Delta t_s/\Delta z$, has two exact properties
+on a uniform grid:
+
+* it moves the centre of mass at exactly v (the first moment is exact), and
+* it spreads the slug like a diffusion with coefficient $D_{num} = \tfrac12 v\Delta z(1 - C)$, so the variance grows by
+  exactly $(1 - C)\,v\,\Delta z$ per unit time. This is the scheme's numerical diffusion (its "modified equation").
+
+So the test checks the code against the analysis of the scheme itself, to rounding error.
+""")
+
+code(r"""
+from firnmodel.hydrology import n_substeps
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+print(f"{'dz (m)':>7} {'C':>6} {'mass ratio':>14} {'centre moved (m)':>17} {'variance growth (m²)':>21} {'theory (1-C) v dz t':>20}")
+for dz_l, col in ((0.1, "C0"), (0.05, "C1"), (0.025, "C2")):
+    n = int(30 / dz_l); dz = np.full(n, dz_l); rho = np.full(n, 500.0); T = np.full(n, T_MELT)
+    z = np.cumsum(dz) - 0.5 * dz
+    lw = 20.0 * np.exp(-0.5 * ((z - 3.0) / 0.5) ** 2) * dz
+    m0 = lw.sum(); z0 = (z * lw).sum() / m0; var0 = ((z - z0) ** 2 * lw).sum() / m0
+    if dz_l == 0.1: ax[0].plot(lw / dz, z, "k--", lw=1, label="initial pulse")
+    C = 1.0 / n_substeps(dz, SEC_PER_DAY, 1.0 / SEC_PER_DAY) / dz_l
+    for _ in range(10):
+        route_water(T, rho, dz, lw, 0.0, SEC_PER_DAY, 1.0 / SEC_PER_DAY, s_wi=0.0, scheme="advection")
+    m1 = lw.sum(); z1 = (z * lw).sum() / m1; var1 = ((z - z1) ** 2 * lw).sum() / m1
+    print(f"{dz_l:7.3f} {C:6.3f} {m1/m0:14.12f} {z1-z0:17.10f} {var1-var0:21.6f} {(1-C)*1.0*dz_l*10:20.6f}")
+    ax[0].plot(lw / dz, z, "-", color=col, label=f"after 10 days, Δz = {dz_l} m")
+    ax[1].bar(str(dz_l), var1 - var0, color=col, alpha=0.6)
+    ax[1].plot(str(dz_l), (1 - C) * dz_l * 10, "kD")
+zz = np.linspace(10, 16, 400)
+ax[0].plot(20.0 * np.exp(-0.5 * ((zz - 13.0) / 0.5) ** 2), zz, "k:", lw=1.5, label="exact (pure translation)")
+ax[0].set_ylim(16, 0); ax[0].set_xlabel("Water content (kg m$^{-3}$)"); ax[0].set_ylabel("Depth (m)")
+ax[0].set_title("Pulse after 10 days at v = 1 m/day"); ax[0].legend(fontsize=8)
+ax[1].set_xlabel("Δz (m)"); ax[1].set_ylabel("Variance growth (m²)")
+ax[1].set_title("Spreading: bars = model, diamonds = upwind theory")
+plt.tight_layout(); plt.show()
+""")
+
+md(r"""
+**Result.** Mass is conserved to 10⁻¹¹, the centre of mass moves exactly 10 m in 10 days (to 10 decimal places), and
+the spreading matches the upwind theory exactly at every resolution. The exact PDE would not spread the pulse at all:
+the spreading is the scheme's numerical diffusion, and it shrinks in proportion to Δz, which is why the method is first
+order. This is the main cost of the upwind scheme, accepted because it is stable for C ≤ 1 and can never create
+negative water.
+""")
+
+md(r"""
+### 6c. Wetting front moving into cold firn (percolation and refreezing together)
+
+**Problem.** As in section 6, but the firn starts at −10 °C. Water now refreezes as it arrives, and a layer passes
+water on only after its whole cold content has been used and it has reached 0 °C.
+
+**Analytical solution.** Per cubic metre, the wetted firn must hold the mobile water $F/v$, the irreducible water
+$\theta_i$ (computed with the porosity after refreezing), and the refrozen water that warmed the firn to 0 °C,
+$\rho_0 H(T_0)/L_f$. Mass balance across the front gives its speed:
+
+$$u = \frac{F}{F/v + \theta_i + \rho_0 H(T_0)/L_f},$$
+
+and behind the front the firn is at 0 °C with density $\rho_0 + \rho_0 H(T_0)/L_f$. With F = 20 kg m⁻² day⁻¹,
+v = 1 m day⁻¹, 2% retention, 500 kg m⁻³ firn at −10 °C, the front moves at about 0.34 m/day, half the speed of the 0 °C
+case, because about 31 kg m⁻³ of water must refreeze to warm each cubic metre of firn.
+""")
+
+code(r"""
+from firnmodel.heat import cold_enthalpy
+F_c, v_c, s_c, rho_c0, T_c0, days_c = 20.0, 1.0, 0.02, 500.0, T_MELT - 10.0, 10
+cold_c = rho_c0 * H_ref(T_c0) / L_FUSION                    # independent: numerical integral
+rho_c1 = rho_c0 + cold_c
+behind_c = F_c / v_c + s_c * saturation_capacity(rho_c1, 1.0)
+u_c = F_c / (behind_c + cold_c)
+print(f"refrozen water per m³ {cold_c:.3f} kg, front speed {u_c:.5f} m/day, front after {days_c} days {u_c*days_c:.4f} m")
+print(f"density behind the front (exact) {rho_c1:.4f} kg m-3\n")
+
+def cold_front(dz_l):
+    n = int(8 / dz_l); dz = np.full(n, dz_l); rho = np.full(n, rho_c0); T = np.full(n, T_c0); lw = np.zeros(n)
+    for _ in range(days_c):
+        route_water(T, rho, dz, lw, F_c, SEC_PER_DAY, v_c / SEC_PER_DAY, s_wi=s_c, scheme="advection")
+    z = np.cumsum(dz) - 0.5 * dz; wc = lw / dz
+    i = np.nonzero(wc >= 0.5 * behind_c)[0][-1]
+    zf = z[i] + (wc[i] - 0.5 * behind_c) * (z[i + 1] - z[i]) / (wc[i] - wc[i + 1])
+    return zf, z, wc, rho, T
+
+dzs_c = [0.2, 0.1, 0.05, 0.025, 0.0125, 0.00625]
+fronts = [cold_front(d) for d in dzs_c]
+order_table(dzs_c, [abs(f[0] - u_c * days_c) for f in fronts], "dz (m)", "abs. error")
+zf, z, wc, rho, T = fronts[2]
+mid = int(0.5 / 0.05)
+print(f"\nΔz = 0.05 m, behind the front: density {rho[mid]:.4f} kg m-3, temperature {T[mid]-273.15:+.6f} °C")
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+ax[0].plot(wc, z, label="model"); ax[0].axhline(u_c * days_c, color="k", ls="--", label=f"analytical front, {u_c*days_c:.2f} m")
+ax[0].set_ylim(6, 0); ax[0].set_xlabel("Liquid water content (kg m$^{-3}$)"); ax[0].set_ylabel("Depth (m)")
+ax[0].set_title("Water after 10 days (Δz = 5 cm)"); ax[0].legend(fontsize=8)
+ax[1].plot(rho, z, color="C1", label="model"); ax[1].axhline(u_c * days_c, color="k", ls="--")
+ax[1].axvline(rho_c1, color="0.5", ls=":", label=f"exact {rho_c1:.1f} kg m$^{{-3}}$")
+ax[1].set_ylim(6, 0); ax[1].set_xlabel("Density (kg m$^{-3}$)"); ax[1].set_title("Refrozen density"); ax[1].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+""")
+
+md(r"""
+**Result.** Behind the front the model has exactly the analytical density and is at 0 °C: all the energy needed to warm
+the firn came from latent heat of refreezing. The front position agrees within 2.3% with 0.2 m layers, within 1% for 0.1 m or thinner,
+and within 0.06% on the finest grid. The error falls at an observed order of about 1.4, but with one irregular step: each layer must
+refreeze completely before it passes water on, so the front advances one whole layer at a time and its position is
+only defined to within about one layer. This test couples the hyperbolic transport with the latent-heat (energy)
+balance, so it checks the meltwater physics as a whole rather than the transport alone.
 """)
 
 md(r"""
@@ -757,11 +889,11 @@ md(r"""
 the 10 m temperature. Runoff is a small quantity (about 0.35 m w.e.), so its differences of 0.02–0.03 m w.e. are
 5–10% of it. The convergence is not clean, though:
 
-* **Time step:** differences shrink, but slowly. Firn air content and the 10 m temperature approach first order; total
-  refreezing and runoff converge at an order of only about 0.5. First order is the best possible here, because the
+* **Time step:** differences shrink, but slowly. Firn air content approaches first order and the 10 m temperature changes by less than 0.02 K
+  between the finest levels; total refreezing and runoff converge at an order of only about 0.5. First order is the best possible here, because the
   processes are applied one after another (operator splitting). Switch-like rules in the model, such as "refreeze up
   to the cold content" and the permeability cut-off, likely lower it further, though this was not isolated.
-* **Layer thickness:** firn air content converges (order 2.1, then 1.0), but refreezing and runoff keep drifting by about
+* **Layer thickness:** firn air content settles (it changes by less than 0.01 m between the finest levels), but refreezing and runoff keep drifting by about
   0.015 m w.e. per halving (0.5% of refreezing), with thinner layers giving slightly more runoff, and the 10 m temperature changes by about
   0.04 K per halving without settling. The most likely reason: ice layers form layer by layer, so how quickly a layer
   seals off depends on its thickness, and the resolution partly sets how thick the ice layers are.
@@ -776,7 +908,10 @@ uncertainty in the physical parameters (degree-day factor, percolation speed, pe
   layers) and, with the default Crank–Nicolson scheme, 2nd order in time (1st with the backward-Euler option), down to
   Δz ≈ 1.6 cm and Δt ≈ 33 minutes; it handles the flux boundary condition exactly and reproduces the damped, delayed
   seasonal temperature wave.
-* **Refreezing** conserves energy exactly; **mass** is conserved to rounding error with all processes active.
+* **Refreezing** conserves energy exactly, however the water arrives; **mass** is conserved to rounding error with all
+  processes active.
+* The **meltwater advection** scheme moves water at exactly the right speed, spreads it exactly as upwind theory
+  predicts, and reproduces the analytical speed of a front that refreezes into cold firn.
 * The **full model** reproduces the analytical Herron & Langway steady state when run as a dry site.
 * The **overburden law** and the **advection** option converge at first order, as their schemes predict.
 * The **full coupled model** settles down under refinement (refreezing within about 1% at the preset's settings) but converges

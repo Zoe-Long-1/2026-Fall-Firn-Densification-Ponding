@@ -4,7 +4,7 @@ Expected output of: python examples/run_example.py
 cumulative melt      : 3.899 m w.e.
 cumulative refrozen  : 3.899 m w.e.
 cumulative drainage  : 0.000 m w.e.
-max surface pond     : 0.446 m
+max surface pond     : 0.445 m
 max liquid in column : 0.396 m w.e.
 firn air content     : 8.23 -> 5.53 m
-mass balance error   : -2.91e-11 kg m^-2
+mass balance error   : -3.27e-11 kg m^-2

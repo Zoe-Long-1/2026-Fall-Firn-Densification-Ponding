@@ -86,3 +86,19 @@ def test_bucket_drains_whole_column_in_one_step():
     retained = 0.02 * saturation_capacity(rho, dz)
     assert np.allclose(lw, retained)
     assert abs(out["drainage"] - (50.0 - retained.sum())) < 1e-9
+
+
+def test_refreezing_conserves_energy_however_water_arrives():
+    """A cold layer must refreeze exactly its cold content, m * H(T) / L, whether the
+    water arrives at once or over many sub-steps (H = heat to warm ice to 0 degC)."""
+    from firnmodel.hydrology import refreeze
+    from firnmodel.heat import cold_enthalpy
+    from firnmodel.constants import L_FUSION
+    exact = 500.0 * 0.05 * cold_enthalpy(T_MELT - 10.0) / L_FUSION
+    for parts in (1, 7, 100):
+        T = np.array([T_MELT - 10.0]); rho = np.array([500.0]); dz = np.array([0.05]); lw = np.zeros(1)
+        total = 0.0
+        for _ in range(parts):
+            lw += 10.0 / parts
+            total += refreeze(T, rho, dz, lw)
+        assert abs(total - exact) < 1e-9 and abs(T[0] - T_MELT) < 1e-9

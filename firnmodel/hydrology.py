@@ -25,7 +25,7 @@ All water amounts are masses per unit area [kg m^-2] (= mm w.e.).
 """
 import numpy as np
 from .constants import RHO_ICE, RHO_WATER, T_MELT, L_FUSION
-from .heat import heat_capacity_ice
+from .heat import cold_enthalpy, temperature_from_cold_enthalpy
 
 COURANT_MAX = 0.9
 
@@ -63,17 +63,31 @@ def refreeze(T, rho, dz, lw):
     wet = lw > 0.0
     if not wet.any():
         return 0.0
-    m = rho * dz
-    c = heat_capacity_ice(T)
-    cold_content = c * m * (T_MELT - T) / L_FUSION      # water it can freeze
-    pore_room = (RHO_ICE - rho) * dz
-    R = np.clip(np.minimum(np.minimum(lw, cold_content), pore_room), 0.0, None)
+    R, T_new = freeze_amount(T, rho * dz, lw, (RHO_ICE - rho) * dz)
     R[~wet] = 0.0
-    T += R * L_FUSION / (c * m)
-    np.minimum(T, T_MELT, out=T)
+    T[wet] = T_new[wet]
     rho += R / dz
     lw -= R
     return float(R.sum())
+
+
+def freeze_amount(T, m, water, pore_room):
+    """Energy-conserving refreezing of liquid water (at 0 degC) in ice of mass m at T.
+
+    Energy balance, with H(T) the heat needed to warm 1 kg of ice to 0 degC
+    (heat capacity c(T) integrated exactly):
+        m H(T) - L R = (m + R) H(T_new)
+    i.e. the latent heat released warms both the firn and the newly frozen ice.
+    The cold content m H(T) / L caps R (the layer then reaches 0 degC).
+    The result does not depend on how the water arrives (all at once or in
+    portions over several sub-steps).
+    Returns (R, T_new).
+    """
+    H = cold_enthalpy(T)
+    cold_content = m * H / L_FUSION                    # water the layer can freeze
+    R = np.clip(np.minimum(np.minimum(water, cold_content), pore_room), 0.0, None)
+    H_new = np.maximum((m * H - L_FUSION * R) / (m + R), 0.0)
+    return R, np.minimum(temperature_from_cold_enthalpy(H_new), T_MELT)
 
 
 def _overflow(rho, dz, lw):
@@ -202,13 +216,10 @@ def route_water_bucket(T, rho, dz, lw, q_surface, s_wi=0.02, rho_imp=830.0,
             continue
 
         # 1. refreezing
-        m = rho[i] * dz[i]
-        c = heat_capacity_ice(T[i])
-        cold_content = c * m * (T_MELT - T[i]) / L_FUSION
-        pore_room = (RHO_ICE - rho[i]) * dz[i]
-        R = max(0.0, min(w, cold_content, pore_room))
+        R, T_new = freeze_amount(T[i], rho[i] * dz[i], w, (RHO_ICE - rho[i]) * dz[i])
+        R = float(R)
         if R > 0.0:
-            T[i] = min(T_MELT, T[i] + R * L_FUSION / (c * m))
+            T[i] = float(T_new)
             rho[i] += R / dz[i]
             w -= R
             refrozen += R
