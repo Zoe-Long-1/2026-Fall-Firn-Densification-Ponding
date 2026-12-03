@@ -2,7 +2,7 @@
 
 ## Tools used
 
-- **Claude (Anthropic), Opus 5.5 model, through claude.ai**, used as an AI coding agent.
+- **Claude Code (Anthropic), Opus 5.5 model**, used as an AI coding agent.
 
 ## How the AI supported development
 
@@ -24,7 +24,7 @@
   equations in the README.
 - I re-ran the verification notebook and confirmed the observed convergence orders.
 - I checked the Herron–Langway and Calonne et al. constants against the original papers.
-- I ran the app scenarios and checked that the results are physically sensible.
+- I ran the app scenarios and checked that the results make physical sense.
 
 ## External code and references
 
