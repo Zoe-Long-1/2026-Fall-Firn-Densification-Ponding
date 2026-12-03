@@ -14,13 +14,15 @@ against analytical solutions. No separate solver is written here.
 
 | § | What is tested | Analytical solution | Code tested |
 |---|---|---|---|
-| 1 | Heat equation (parabolic PDE), interior and time stepping | decaying sine mode | `heat.heat_step`, `heat.thomas` |
+| 1 | Heat equation (parabolic PDE): interior, time stepping, uneven layers, sudden change | decaying sine mode; erf step solution | `heat.heat_step`, `heat.thomas` |
 | 2 | Heat equation, basal heat-flux boundary condition | linear steady state | `heat.heat_step` |
 | 3 | Latent heat of refreezing | energy balance | `hydrology.route_water` |
 | 4 | Full model: dry densification + accumulation + layers | Herron & Langway steady-state profile | `model.FirnColumn` |
 | 5 | Overburden densification law | closed-form ODE solution | `densification.densify_overburden` |
 | 6 | Meltwater advection option (hyperbolic PDE) | kinematic wetting-front speed | `hydrology.route_water` (advection) |
 | 7 | Mass conservation with melt and ponding | exact budget | `model.FirnColumn` |
+| 8 | Heat equation with seasonal surface forcing | damped, delayed temperature wave | `heat.heat_step` |
+| 9 | Full coupled model (no analytical solution) | self-convergence under refinement | `model.FirnColumn` |
 
 Error measure throughout: root-mean-square (RMS) error, and the observed order of convergence
 $p = \log_2(e_{h}/e_{h/2})$ when the grid spacing or time step is halved.
@@ -100,21 +102,33 @@ plt.tight_layout(); plt.show()
 md(r"""
 ### Grid refinement (space) and time-step refinement
 
-* **Space:** Crank–Nicolson with 4000 small steps, so the time error is negligible and only the spatial error remains.
-  Expected order 2 (central differences on a uniform grid).
-* **Time:** 2000 cells, so the spatial error is negligible. Expected order 1 for backward Euler, 2 for Crank–Nicolson.
+* **Space:** Δz from 1 m down to 1.6 cm, using Crank–Nicolson with 4000 small steps so the time error is negligible and
+  only the spatial error remains. Expected order 2 (central differences).
+* **Time:** Δt from about 6 days down to about 33 minutes. At very small Δt the time error would fall below the spatial
+  error of any affordable grid, and the measured order would stall. To isolate the time error exactly, the time study
+  compares against the exact solution of the *spatially discrete* equations. On a uniform grid the sine shape is an exact
+  pattern (eigenvector) of the discrete operator too: it decays as $e^{-\lambda_h t}$ with
+  $\lambda_h = \frac{4\kappa}{\Delta z^2}\sin^2\!\left(\frac{\pi\,\Delta z}{2L}\right)$, which tends to
+  $\kappa\pi^2/L^2$ as Δz → 0. Any remaining difference is then purely the time-stepping error.
+  Expected order 1 for backward Euler, 2 for Crank–Nicolson.
 """)
 
 code(r"""
-ns = [10, 20, 40, 80]
+ns = [10, 20, 40, 80, 160, 320, 640]
 e_space = [rms(*sine_case(n, 4000, 0.5)[1:]) for n in ns]
 dzs = [L / n for n in ns]
 order_table(dzs, e_space, "dz (m)")
 
-nts = [10, 20, 40, 80, 160]
+def sine_time_error(n, nt, theta):
+    # error against the exact solution of the spatially discrete system (isolates the time error)
+    z, T, _ = sine_case(n, nt, theta)
+    lam_h = 4 * kappa / (L / n) ** 2 * np.sin(np.pi * (L / n) / (2 * L)) ** 2
+    return rms(T, T0 + A * np.sin(np.pi * z / L) * np.exp(-lam_h * t_end))
+
+nts = [10, 20, 40, 80, 160, 320, 640, 1280, 2560]
 dts = [t_end / nt / SEC_PER_DAY for nt in nts]
-e_be = [rms(*sine_case(2000, nt, 1.0)[1:]) for nt in nts]
-e_cn = [rms(*sine_case(2000, nt, 0.5)[1:]) for nt in nts]
+e_be = [sine_time_error(40, nt, 1.0) for nt in nts]
+e_cn = [sine_time_error(40, nt, 0.5) for nt in nts]
 print(); order_table(dts, e_be, "dt (days) BE")
 print(); order_table(dts, e_cn, "dt (days) CN")
 
@@ -131,10 +145,71 @@ plt.tight_layout(); plt.show()
 """)
 
 md(r"""
-**Result.** The observed orders match theory: about 2 in space, 1 for backward Euler and 2 for Crank–Nicolson in time.
+**Result.** The observed orders match theory at every level: 2.0 in space down to Δz = 1.6 cm, and in time 1.0 for
+backward Euler and 2.0 for Crank–Nicolson down to Δt ≈ 33 minutes, where the Crank–Nicolson error is about 3 × 10⁻⁹ K.
 At the model's settings (Δz = 0.1 m, Δt = 1.5 days) these errors are far below the uncertainty of the physical
 parameterisations. The model uses Crank–Nicolson by default: second order in both space and time, and
 unconditionally stable. Its one weakness, near sudden changes, is tested below.
+""")
+
+md(r"""
+### Uneven layers
+
+The model's layers move with the snow, so their thicknesses are uneven: thin fresh snow on top, compacted firn below,
+and abrupt changes where layers merge. Finite-volume schemes can lose accuracy on irregular grids, so the sine-mode
+test is repeated on two kinds of uneven layers with the same total thickness:
+
+* **Stretched:** thicknesses change smoothly with depth, by a factor of about 7 from top to bottom.
+* **Random:** each layer's thickness is scaled by a random factor between 0.5 and 1.5, so neighbouring layers can
+  differ by a factor of up to 3.
+
+Each refinement level uses a new grid with twice as many layers and the same kind of irregularity.
+Crank–Nicolson with 4000 steps, as in the space study above.
+""")
+
+code(r"""
+def uneven_grid(n, kind, seed=0):
+    if kind == "uniform":
+        w = np.ones(n)
+    elif kind == "stretched":
+        w = np.exp(-2.0 * np.linspace(0, 1, n))
+    else:
+        w = 1 + 0.5 * np.random.default_rng(seed).uniform(-1, 1, n)
+    return L * w / w.sum()
+
+def sine_case_grid(dz, nt=4000, theta=0.5):
+    z = np.cumsum(dz) - 0.5 * dz
+    k = np.full(len(dz), kcond); rho_c = k / kappa
+    T = T0 + A * np.sin(np.pi * z / L); dt = t_end / nt
+    for _ in range(nt):
+        T = heat_step(T, dz, k, rho_c, dt, T0, T0, bottom="dirichlet", T_bot_old=T0, T_bot_new=T0, theta=theta)
+    return z, T, T0 + A * np.sin(np.pi * z / L) * np.exp(-kappa * np.pi**2 * t_end / L**2)
+
+ns_u = [10, 20, 40, 80, 160, 320]
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+for kind, style in (("uniform", "o-"), ("stretched", "s-"), ("random", "^-")):
+    errs_u = [rms(*sine_case_grid(uneven_grid(n, kind))[1:]) for n in ns_u]
+    print(kind); order_table([L / n for n in ns_u], errs_u, "mean dz (m)"); print()
+    ax[1].loglog([L / n for n in ns_u], errs_u, style, label=kind)
+dz_r = uneven_grid(40, "random")
+z_r, T_r, ex_r = sine_case_grid(dz_r)
+ax[0].plot(ex_r - 273.15, z_r, "k-", lw=2, label="analytical")
+ax[0].plot(T_r - 273.15, z_r, "^", ms=4, color="C2", label="random layers (40)")
+for e in np.cumsum(dz_r):
+    ax[0].axhline(e, color="0.85", lw=0.5, zorder=0)
+ax[0].invert_yaxis(); ax[0].set_xlabel("Temperature (°C)"); ax[0].set_ylabel("Depth (m)")
+ax[0].set_title("Random layers (grey lines = layer boundaries)"); ax[0].legend()
+ax[1].loglog([L / n for n in ns_u], 1e-2 * (np.array([L / n for n in ns_u]) / 1.0) ** 2, "k--", label="slope 2")
+ax[1].set_xlabel("Mean layer thickness (m)"); ax[1].set_ylabel("RMS error (K)"); ax[1].set_title("Convergence on uneven layers")
+ax[1].legend()
+plt.tight_layout(); plt.show()
+""")
+
+md(r"""
+**Result.** Second-order convergence survives on both uneven grids: order 2.0 for the stretched layers and 1.9–2.2 for
+the random ones, with errors only about twice those on uniform layers. The harmonic-mean conductance between unequal
+neighbours keeps the heat flux consistent, so the scheme does not drop to first order as some finite-volume schemes
+do on irregular grids. This matters because the model's moving layers are never uniform.
 """)
 
 md(r"""
@@ -390,14 +465,24 @@ ax[1].plot(rho_n - rho_e, zc); ax[1].invert_yaxis()
 ax[1].set_xlabel("Model − analytical (kg m$^{-3}$)"); ax[1].set_title(f"RMS = {rms(rho_n, rho_e):.3f} kg m$^{{-3}}$")
 plt.tight_layout(); plt.show()
 
-dzs = [0.4, 0.2, 0.1]
+dzs = [0.4, 0.2, 0.1, 0.05, 0.025]
 errs = [rms(*hl_case(d, 1.0)[1:]) for d in dzs]
 order_table(dzs, errs, "dz (m)")
+
+# below the top layer, what limits the error at fine dz? repeat at dz = 0.05 m with smaller time steps
+print("\nError between 1 and 20 m depth, dz = 0.05 m:")
+for dtd in (1.0, 0.5, 0.25):
+    zc_t, rho_t, ex_t = hl_case(0.05, dtd)
+    sel = (zc_t > 1) & (zc_t < 20)
+    print(f"   dt = {dtd:4} days: RMS error {rms(rho_t[sel], ex_t[sel]):.4f} kg m-3")
 """)
 
 md(r"""
 **Result.** The model reproduces the analytical profile to well under 1 kg m⁻³ RMS, and the error decreases as
-layers get thinner (observed order between 1 and 2). The largest local errors are (i) in the top layer, which is still being filled with new snow and so mixes
+layers get thinner, from 0.41 kg m⁻³ at Δz = 0.4 m to 0.014 kg m⁻³ at 2.5 cm (observed order 1.8 falling to 0.5).
+The order falls because, at fine Δz, a different error takes over: below the top layer the remaining error is set by
+the time step, not the layer thickness. At Δz = 0.05 m it halves each time Δt is halved (about 0.017, 0.008 and
+0.003 kg m⁻³ at 1, 0.5 and 0.25 days), so refining Δz alone cannot reduce it further. The largest local errors are (i) in the top layer, which is still being filled with new snow and so mixes
 snow of different ages, and (ii) at about 23 m, where snow deposited during the run meets the layers of the
 original column. Elsewhere the error is about 0.01 kg m⁻³.
 Because the per-step density update integrates the rate law exactly, this test mostly checks the accumulation,
@@ -438,13 +523,14 @@ plt.plot(t / SEC_PER_DAY, ob_exact(350.0, sigma, 263.15, t), "k-", lw=2, label="
 plt.plot(t[::10] / SEC_PER_DAY, hist[::10], "o", ms=4, label="model, Δt = 1 day")
 plt.xlabel("Time (days)"); plt.ylabel("Density (kg m$^{-3}$)"); plt.title(f"σ = {sigma/1000:.1f} kPa, T = −10 °C"); plt.legend(); plt.show()
 
-dts = [4, 2, 1, 0.5, 0.25]
+dts = [4, 2, 1, 0.5, 0.25, 0.125, 0.0625]
 errs = [abs(ob_run(d)[0][-1] - ob_exact(350.0, sigma, 263.15, 200 * SEC_PER_DAY)) for d in dts]
 order_table(dts, errs, "dt (days)", "abs. error")
 """)
 
 md(r"""
-**Result.** The observed order approaches 1 as Δt shrinks, as expected for freezing η over each step. The error after
+**Result.** The observed order rises from about 0.7 at large steps to exactly 1.0 below Δt = 0.25 days, as expected for
+freezing η over each step; the coarse steps are simply not yet in the asymptotic range. The error after
 200 days at Δt = 1 day is about 0.4 kg m⁻³ out of a 150 kg m⁻³ change.
 """)
 
@@ -493,7 +579,7 @@ plt.axhline(front_exact(0.02), color="k", ls="--", label=f"analytical front, {fr
 plt.gca().invert_yaxis(); plt.xlim(0, behind * 1.3); plt.ylim(12, 0)
 plt.xlabel("Liquid water content (kg m$^{-3}$)"); plt.ylabel("Depth (m)"); plt.title("Wetting front after 10 days"); plt.legend(); plt.show()
 
-dzs = [0.2, 0.1, 0.05, 0.025]
+dzs = [0.2, 0.1, 0.05, 0.025, 0.0125, 0.00625]
 for s in (0.0, 0.02):
     print(f"S_wi = {s}: exact front depth {front_exact(s):.3f} m")
     order_table(dzs, [abs(front(d, s)[0] - front_exact(s)) for d in dzs], "dz (m)", "abs. error")
@@ -501,8 +587,8 @@ for s in (0.0, 0.02):
 """)
 
 md(r"""
-**Result.** The front moves at the analytical speed, and the position error is close to first order in Δz, as expected for
-upwind. Upwind's numerical diffusion smears the front over a few layers; that does not move its midpoint.
+**Result.** The front moves at the analytical speed, and the position error is first order in Δz down to 6 mm layers, as
+expected for upwind (one level dips to 0.74 with retention, then the order returns to 1.0–1.1). Upwind's numerical diffusion smears the front over a few layers; that does not move its midpoint.
 """)
 
 md(r"""
@@ -528,22 +614,180 @@ for name, kw in cases.items():
 
 md(r"""
 **Result.** Mass is conserved to rounding error (~10⁻¹⁰ kg m⁻² out of ~10⁴ kg m⁻²) in every configuration.
+""")
+
+md(r"""
+## 8. Heat equation: seasonal surface forcing
+
+**Problem.** The model's own forcing: surface temperature $T_s(t) = T_{mean} + A\cos(\omega t)$ with
+ω = 2π / 1 year, over a deep uniform column with an insulated base.
+
+**Analytical solution.** Once the start-up has died away, the temperature is a wave that weakens and arrives later
+with depth:
+
+$$T(z,t) = T_{mean} + A\,e^{-z/d}\cos\!\left(\omega t - \frac{z}{d}\right), \qquad d = \sqrt{\frac{2\kappa}{\omega}}$$
+
+The amplitude falls by a factor e every damping depth d, and the wave is delayed by $z/(d\,\omega)$: half a year at
+z = πd. With κ = 10⁻⁶ m² s⁻¹ (dense firn and ice), d ≈ 3.2 m, so the seasonal signal is about 1% of its surface value
+by 15 m. This is why winter cold reaches only the top several metres in the firn model.
+
+**Set-up.** T_mean = −20 °C, A = 15 °C, 30 m column, starting on the analytical solution so no warm-up period is needed;
+one year is simulated. Error = RMS over the top 15 m and over every step of the year.
+""")
+
+code(r"""
+YEAR = 365.0 * SEC_PER_DAY
+kap_s, Tm_s, A_s = 1.0e-6, 253.15, 15.0
+omega = 2 * np.pi / YEAR
+d_s = np.sqrt(2 * kap_s / omega)
+seasonal_exact = lambda z, t: Tm_s + A_s * np.exp(-z / d_s) * np.cos(omega * t - z / d_s)
+
+def seasonal_run(dz, dt_days, theta=0.5, depth=30.0, keep=False):
+    n = int(round(depth / dz)); dzv = np.full(n, dz); z = np.cumsum(dzv) - 0.5 * dzv
+    k = np.full(n, 2.0); rho_c = k / kap_s
+    T = seasonal_exact(z, 0.0); dt = dt_days * SEC_PER_DAY; top = z < 15
+    errs, snaps, t = [], [], 0.0
+    for _ in range(int(round(YEAR / dt))):
+        Ts0, Ts1 = Tm_s + A_s * np.cos(omega * t), Tm_s + A_s * np.cos(omega * (t + dt))
+        T = heat_step(T, dzv, k, rho_c, dt, Ts0, Ts1, bottom="neumann", theta=theta); t += dt
+        errs.append(rms(T[top], seasonal_exact(z[top], t)))
+        if keep: snaps.append((t, T.copy()))
+    return np.sqrt(np.mean(np.square(errs))), z, snaps
+
+print(f"damping depth d = {d_s:.2f} m")
+_, z_s, snaps = seasonal_run(0.1, 1.0, keep=True)
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.5))
+for frac, col in zip((0.0, 0.25, 0.5, 0.75), ("C0", "C1", "C3", "C2")):
+    t_k, T_k = min(snaps, key=lambda s: abs(s[0] / YEAR - frac - 1/365))
+    ax[0].plot(seasonal_exact(z_s, t_k) - 273.15, z_s, "-", color=col, lw=2, alpha=0.5)
+    ax[0].plot(T_k[::4] - 273.15, z_s[::4], "o", color=col, ms=3, label=f"{frac * 12:.0f} months after the coldest day")
+ax[0].plot(Tm_s - 273.15 + A_s * np.exp(-z_s / d_s), z_s, "k:", lw=1, label="envelope  T_mean ± A e^(−z/d)")
+ax[0].plot(Tm_s - 273.15 - A_s * np.exp(-z_s / d_s), z_s, "k:", lw=1)
+ax[0].set_ylim(15, 0); ax[0].set_xlabel("Temperature (°C)"); ax[0].set_ylabel("Depth (m)")
+ax[0].set_title("Profiles: lines = analytical, dots = model (Δz = 0.1 m, Δt = 1 day)"); ax[0].legend(fontsize=8)
+
+dzs_s = [0.4, 0.2, 0.1, 0.05, 0.025]
+e_sz = [seasonal_run(h, 0.125)[0] for h in dzs_s]
+dts_be = [8, 4, 2, 1, 0.5, 0.25]
+e_sbe = [seasonal_run(0.05, h, theta=1.0)[0] for h in dts_be]
+dts_cn = [16, 8, 4, 2, 1]
+e_scn = [seasonal_run(0.00625, h, theta=0.5)[0] for h in dts_cn]
+order_table(dzs_s, e_sz, "dz (m)"); print()
+order_table(dts_be, e_sbe, "dt BE (days)"); print()
+order_table(dts_cn, e_scn, "dt CN (days)")
+ax[1].loglog(dzs_s, e_sz, "o-", label="space, Δz (m): Crank–Nicolson, Δt = 3 h")
+ax[1].loglog(dts_be, e_sbe, "s-", label="time, Δt (days): backward Euler, Δz = 5 cm")
+ax[1].loglog(dts_cn, e_scn, "^-", label="time, Δt (days): Crank–Nicolson, Δz = 6 mm")
+ax[1].set_xlabel("Δz (m)  or  Δt (days)"); ax[1].set_ylabel("RMS error over one year (K)")
+ax[1].set_title("Refinement"); ax[1].legend(fontsize=8)
+plt.tight_layout(); plt.show()
+""")
+
+md(r"""
+**Result.** The model reproduces the weakening, delayed seasonal wave: the dots sit on the analytical profiles, inside
+the $e^{-z/d}$ envelope, and the cold arrives later with depth: the coldest temperatures reach about 5 m roughly three months after the
+coldest surface day, and about 10 m (πd) half a year after it, in midsummer. Refinement gives
+order 2.0 in space down to Δz = 2.5 cm, 1.0 for backward Euler in time down to 6 hours, and 2.0 for Crank–Nicolson down
+to Δt = 2 days, falling to 1.95 at 1 day. Below that the Crank–Nicolson time error becomes comparable to the spatial
+error even of 6 mm layers (about 10⁻⁵ K), so further Δt refinement would need still thinner layers.
+""")
+
+md(r"""
+## 9. Full coupled model: self-convergence
+
+The coupled model (heat, melt, percolation, refreezing, ponding, densification, moving layers) has no analytical
+solution. The standard check is **self-convergence**: run the same case with successively smaller time steps or
+thinner layers and check that the answers settle down. The differences between successive levels play the role of
+the error; their ratio gives an observed order.
+
+**Case.** The web app's *Warming percolation zone* preset (30 years, Crank–Nicolson, finite-speed percolation).
+Quantities compared: total refreezing, total runoff (lateral + through the base), final firn air content, and the
+mean temperature at 10 m over the last year.
+""")
+
+code(r"""
+import time as _time
+preset = dict(T_mean_C=-15, T_amp_C=15, warming_C_per_yr=0.05, accumulation=400, rho_snow=350, ddf=5,
+              percolation="advection", percolation_speed=1.0, runoff_tau_days=10, s_wi=0.05, years=30, depth=30)
+QUANT = [("refrozen", "Total refreezing (m w.e.)"), ("runoff", "Total runoff (m w.e.)"),
+         ("fac", "Final firn air content (m)"), ("T10", "Mean T at 10 m, last year (°C)")]
+
+def preset_run(dz, dt_days):
+    r = FirnColumn(FirnParams(dz=dz, dt_days=dt_days, out_dz=0.05, **preset)).run()
+    last = r["t_days"] > r["t_days"][-1] - 365
+    i10 = np.argmin(abs(r["z_m"] - 10))
+    return dict(refrozen=r["cum_refrozen_mwe"][-1], runoff=r["cum_runoff_mwe"][-1] + r["cum_drainage_mwe"][-1],
+                fac=r["firn_air_m"][-1], T10=np.nanmean(r["T_C"][last, i10]))
+
+def self_convergence(label, hs, results):
+    print(label)
+    print(f"{'step':>8} " + " ".join(f"{q:>10}" for q, _ in QUANT))
+    for h, res in zip(hs, results):
+        print(f"{h:8.4f} " + " ".join(f"{res[q]:10.4f}" for q, _ in QUANT))
+    for q, _ in QUANT:
+        diffs = [abs(results[i][q] - results[i + 1][q]) for i in range(len(hs) - 1)]
+        orders = ["" if i == 0 else f"{np.log2(diffs[i - 1] / diffs[i]):.2f}" for i in range(len(diffs))]
+        print(f"   {q:9} successive differences " + ", ".join(f"{d:.1e}" for d in diffs) + "   orders " + ", ".join(o for o in orders if o))
+    print()
+
+_t0 = _time.time()
+dts_f = [3.0, 1.5, 0.75, 0.375, 0.1875]
+res_t = [preset_run(0.1, h) for h in dts_f]
+self_convergence("Time step Δt (days), layers 0.1 m", dts_f, res_t)
+dzs_f = [0.2, 0.1, 0.05, 0.025]
+res_z = [preset_run(h, 1.5) for h in dzs_f]
+self_convergence("Layer thickness Δz (m), Δt = 1.5 days", dzs_f, res_z)
+print(f"(runtime {_time.time() - _t0:.0f} s)")
+
+fig, ax = plt.subplots(2, 4, figsize=(15, 6))
+for j, (q, lab) in enumerate(QUANT):
+    for a, hs, res, style, col, mark, xl in ((ax[0, j], dts_f, res_t, "o-", "C0", 1.5, "Δt (days)"),
+                                             (ax[1, j], dzs_f, res_z, "s-", "C1", 0.1, "Δz (m)")):
+        a.semilogx(hs, [r[q] for r in res], style, color=col); a.axvline(mark, color="0.7", ls=":")
+        a.minorticks_off(); a.set_xticks(hs); a.set_xticklabels([f"{h:g}" for h in hs], fontsize=8)
+        a.invert_xaxis(); a.set_xlabel(xl)
+    ax[0, j].set_title(lab, fontsize=9)
+fig.suptitle("Warming percolation zone preset under refinement (dotted line = the preset's setting)", fontsize=11)
+plt.tight_layout(); plt.show()
+""")
+
+md(r"""
+**Result.** Every quantity changes by only small amounts under refinement, and the preset's settings (Δz = 0.1 m,
+Δt = 1.5 days) are within about 1% of the finest runs for total refreezing, 0.6% for firn air content and 0.09 K for
+the 10 m temperature. Runoff is a small quantity (about 0.35 m w.e.), so its differences of 0.02–0.03 m w.e. are
+5–10% of it. The convergence is not clean, though:
+
+* **Time step:** differences shrink, but slowly. Firn air content and the 10 m temperature approach first order; total
+  refreezing and runoff converge at an order of only about 0.5. First order is the best possible here, because the
+  processes are applied one after another (operator splitting). Switch-like rules in the model, such as "refreeze up
+  to the cold content" and the permeability cut-off, likely lower it further, though this was not isolated.
+* **Layer thickness:** firn air content converges (order 2.1, then 1.0), but refreezing and runoff keep drifting by about
+  0.015 m w.e. per halving (0.5% of refreezing), with thinner layers giving slightly more runoff, and the 10 m temperature changes by about
+  0.04 K per halving without settling. The most likely reason: ice layers form layer by layer, so how quickly a layer
+  seals off depends on its thickness, and the resolution partly sets how thick the ice layers are.
+
+So the heat solver itself converges at its theoretical rates (sections 1, 2 and 8), while the coupled melt–refreeze
+model converges more slowly and has a mild dependence on layer thickness. That dependence is small compared with the
+uncertainty in the physical parameters (degree-day factor, percolation speed, permeability).
 
 ## Summary and limitations
 
-* The **heat solver** (the core PDE) converges at the theoretical rates: 2nd order in space and, with the default
-  Crank–Nicolson scheme, 2nd order in time (1st with the backward-Euler option); it handles the flux boundary
-  condition exactly.
+* The **heat solver** (the core PDE) converges at the theoretical rates: 2nd order in space (on uniform and uneven
+  layers) and, with the default Crank–Nicolson scheme, 2nd order in time (1st with the backward-Euler option), down to
+  Δz ≈ 1.6 cm and Δt ≈ 33 minutes; it handles the flux boundary condition exactly and reproduces the damped, delayed
+  seasonal temperature wave.
 * **Refreezing** conserves energy exactly; **mass** is conserved to rounding error with all processes active.
 * The **full model** reproduces the analytical Herron & Langway steady state when run as a dry site.
 * The **overburden law** and the **advection** option converge at first order, as their schemes predict.
+* The **full coupled model** settles down under refinement (refreezing within about 1% at the preset's settings) but converges
+  slowly, at an order of about 0.5 for the water budget, and depends mildly on layer thickness.
 
 What these tests do **not** establish:
 * The physical parameterisations themselves (degree-day melt, the bucket scheme, the linear permeability ramp,
   Herron & Langway for wet firn, the Vionnet viscosity at firn densities) are simplifications; there is no analytical
   solution for the coupled melt–refreeze–ponding problem, so only conservation is checked there.
-* Operator splitting between heat conduction, water routing and densification introduces a first-order splitting
-  error in time that the single-process tests above do not isolate.
+* Operator splitting between heat conduction, water routing and densification introduces a time error of at most first
+  order; section 9 shows its combined effect but does not separate the contributions.
 * The heat solver treats each layer as homogeneous; conductivity from Calonne et al. (2011) and the neglect of the
   heat capacity of pore water are modelling choices, not numerical errors.
 """)

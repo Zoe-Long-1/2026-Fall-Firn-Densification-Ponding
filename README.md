@@ -158,13 +158,17 @@ and merging.
 
 | Test | Result |
 |---|---|
-| Heat equation, decaying sine mode | 2nd order in space; 1st order in time (backward Euler), 2nd (Crank–Nicolson) |
+| Heat equation, decaying sine mode | 2nd order in space (Δz down to 1.6 cm); 2nd order in time with Crank–Nicolson, 1st with backward Euler (Δt down to 33 min) |
+| Heat equation on uneven layers (stretched and random) | 2nd order in space, errors about 2× those on uniform layers |
+| Heat equation, sudden surface warming (erf solution) | Crank–Nicolson overshoots above 0 °C at large κΔt/Δz²; backward Euler never does |
 | Heat equation, basal heat flux steady state T = T_s + qz/k | exact to rounding error |
+| Heat equation, seasonal surface forcing (damped, delayed wave) | 2nd order in space; 1st (BE) / 2nd (CN) order in time |
 | Latent heat of refreezing | exact |
-| Full model, dry site vs Herron & Langway steady profile | RMS 0.05 kg m⁻³ at Δz = 0.1 m, decreasing with Δz |
+| Full model, dry site vs Herron & Langway steady profile | RMS 0.05 kg m⁻³ at Δz = 0.1 m, decreasing with Δz until the time-step error dominates |
 | Overburden law, single layer | 1st order in time step |
-| Advection wetting-front speed | close to 1st order in Δz |
+| Advection wetting-front speed | 1st order in Δz (down to 6 mm) |
 | Mass conservation, all processes on | ~10⁻¹⁰ kg m⁻² |
+| Full coupled model, self-convergence (Warming percolation zone preset) | refreezing within ~1% of the finest runs; converges slowly (order ~0.5 in Δt) with a mild dependence on layer thickness |
 
 The same checks run as `tests/` in GitHub Actions before each deployment.
 
